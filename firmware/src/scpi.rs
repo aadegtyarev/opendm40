@@ -816,18 +816,17 @@ fn dcv_arg(a: &[u8]) -> Dbg {
     Dbg::Ad2(5, (w[1] & 0x3F) as u8, (w[2].clamp(1, 16) | w[0].min(3) << 8) as u16, (w[3] & 0x0F) as u8)
 }
 
-/// WAVeform:<sub> (scope_wav.rs): Ok(None) = WAV:SOURce (CHANnel1 only;
-/// the query's reply is put by the caller).
+/// WAVeform:<sub> (scope_wav.rs).
 #[inline(never)] // region B: polled while the Wave view streams
-fn wav_cmd(sub: &[u8], a: &[u8], query: bool) -> Result<Option<Cmd>, &'static str> {
+fn wav_cmd(sub: &[u8], a: &[u8], query: bool) -> Result<Cmd, &'static str> {
     const BAD: &str = "Illegal parameter value";
     if kw(sub, "PREamble") && query {
-        Ok(Some(Cmd::WavPre))
+        Ok(Cmd::WavPre)
     } else if (kw(sub, "DATA") || sub.is_empty()) && query {
-        Ok(Some(Cmd::WavData))
+        Ok(Cmd::WavData)
     } else if kw(sub, "POINts") {
         if query {
-            return Ok(Some(Cmd::WavPoints(None)));
+            return Ok(Cmd::WavPoints(None));
         }
         let n = if kw(a, "MAXimum") || kw(a, "RAW") {
             u32::MAX
@@ -839,20 +838,24 @@ fn wav_cmd(sub: &[u8], a: &[u8], query: bool) -> Result<Option<Cmd>, &'static st
                 _ => return Err(BAD),
             }
         };
-        Ok(Some(Cmd::WavPoints(Some(n))))
+        Ok(Cmd::WavPoints(Some(n)))
     } else if kw(sub, "FORMat") {
         if query {
-            Ok(Some(Cmd::WavFormat(None)))
+            Ok(Cmd::WavFormat(None))
         } else if kw(a, "WORD") {
-            Ok(Some(Cmd::WavFormat(Some(true))))
+            Ok(Cmd::WavFormat(Some(true)))
         } else if kw(a, "BYTE") {
-            Ok(Some(Cmd::WavFormat(Some(false))))
+            Ok(Cmd::WavFormat(Some(false)))
         } else {
             Err(BAD)
         }
     } else if kw(sub, "SOURce") {
-        if query || kw(a.strip_suffix(b"1").unwrap_or(&[]), "CHANnel") {
-            Ok(None)
+        if query {
+            Ok(Cmd::WavSource(None))
+        } else if kw(a.strip_suffix(b"1").unwrap_or(&[]), "CHANnel") {
+            Ok(Cmd::WavSource(Some(false)))
+        } else if kw(a.strip_suffix(b"2").unwrap_or(&[]), "CHANnel") {
+            Ok(Cmd::WavSource(Some(true)))
         } else {
             Err(BAD)
         }
@@ -996,15 +999,17 @@ fn nums<const N: usize>(a: &[u8]) -> [u32; N] {
 ///   WAVeform:POINts SCReen|MAXimum|<n> (default SCReen: 400 screen columns;
 ///   MAX: the whole acquisition record; n: the record decimated to at most n
 ///   points)   WAVeform:FORMat BYTE|WORD (code >> 2 | the 10-bit ADC code as
-///   16-bit little endian)   WAVeform:SOURce CHANnel1
+///   16-bit little endian)   WAVeform:SOURce CHANnel1|CHANnel2 (CH2: the DMM
+///   channel's samples on CH1's time axis, src/scope_wav.rs)
+///   WAVeform:DATA? (CH1 SCReen + BYTE: #3400 + 400 bytes, as before; else a
+///   block from src/scope_wav.rs)   WAVeform:PREamble? (Keysight / Rigol
+///   layout: format,type,points,count,xinc,xorig,xref,yinc,yorig,yref)
+///   CHANnel2:DISPlay ON|OFF (CH2, the DMM channel, on the scope page)
 ///   CURSor:MODE OFF|MANual   CURSor:MANual:TYPE TIME|AMPLitude (X|Y)
 ///   CURSor:MANual:SOURce CHANnel1   CURSor:MANual:CAX|CBX <s> (from the
 ///   trigger point, to a graph column: 1..389, 1/39 div; off the graph
 ///   -222)   CAY|CBY <V> (to a row)   XDELta? IXDELta? YDELta?
 ///   (App::scpi_curs: the cursor tab's X / Y cursors, the UI's own state)
-///   WAVeform:DATA? (SCReen + BYTE: #3400 + 400 bytes, as before; else a
-///   block from src/scope_wav.rs)   WAVeform:PREamble? (Keysight / Rigol
-///   layout: format,type,points,count,xinc,xorig,xref,yinc,yorig,yref)
 ///   Volts (CHAN1:SCAL, TRIG:LEV, measurements, WAV:PRE) are at the probe
 ///   tip: the probe factor of the scope settings window (x0.1..x1000) is
 ///   applied; there is no SCPI probe command.
@@ -1056,6 +1061,11 @@ pub enum Cmd {
     WavPoints(Option<u32>),
     /// WAV:FORMat: Some(true) WORD, Some(false) BYTE; None = ?
     WavFormat(Option<bool>),
+    /// WAV:SOURce: Some(true) CHANnel2 (the DMM channel), Some(false)
+    /// CHANnel1; None = ?
+    WavSource(Option<bool>),
+    /// CHANnel2:DISPlay: CH2 (the DMM channel) on the scope page.
+    Ch2Disp(Option<bool>),
     /// CURSor (App::scpi_curs), item and value (None = ?): the MANual
     /// leaves of `CURS_LEAF` (s / V), MODE (`CURS_MODE`: 0 OFF, 1 MANual),
     /// MANual:TYPE (`CURS_TYPE`: 0 TIME, 1 AMPLitude).
@@ -1781,6 +1791,19 @@ fn gen_scope_cmd(parts: &[&[u8]], arg: &[u8], query: bool) -> Result<Cmd, &'stat
             Err("Undefined header")
         };
     }
+    if p0.ends_with(b"2") {
+        // CHANnel2:DISPlay: CH2, the DMM channel, on the scope page (as
+        // GENerator:DISPlay the GEN trace).
+        return if parts.len() == 2 && kw(sub, "DISPlay") {
+            match (query, on_off(a)) {
+                (true, _) => Ok(Cmd::Ch2Disp(None)),
+                (false, Some(b)) => Ok(Cmd::Ch2Disp(Some(b))),
+                _ => Err(BAD),
+            }
+        } else {
+            Err("Undefined header")
+        };
+    }
     // CHANnel[1]
     if kw(sub, "COUPling") {
         Ok(Cmd::ChCoup(pick(&["DC", "AC"])?.map(|i| i == 1)))
@@ -2408,7 +2431,7 @@ impl Scpi {
                 // Generator and scope settings: a set with a value that does
                 // not parse is -224 (-109 without one), one outside the
                 // setting's domain -222; the setting is left as it was.
-                _ if kw(p0, "SOURce") || kw(p0, "OUTPut") || kw(p0, "TIMebase") || kw(p0.strip_suffix(b"1").unwrap_or(p0), "CHANnel") || kw(p0, "TRIGger") || kw(p0, "GENerator") => {
+                _ if kw(p0, "SOURce") || kw(p0, "OUTPut") || kw(p0, "TIMebase") || kw(p0.strip_suffix(b"1").or(p0.strip_suffix(b"2")).unwrap_or(p0), "CHANnel") || kw(p0, "TRIGger") || kw(p0, "GENerator") => {
                     match gen_scope_cmd(parts, arg, query) {
                         Ok(c) => out = Out::Instr(c),
                         Err(e) => self.err_arg(no_arg, e),
@@ -3121,12 +3144,7 @@ impl Scpi {
                     };
                 }
                 _ if kw(p0, "WAVeform") => match wav_cmd(parts.get(1).copied().unwrap_or(&[]), trim(arg), query) {
-                    Ok(Some(c)) => out = Out::Instr(c),
-                    Ok(None) => {
-                        if query {
-                            self.put(b"CHAN1");
-                        }
-                    }
+                    Ok(c) => out = Out::Instr(c),
                     Err(e) => self.err_arg(no_arg, e),
                 },
                 _ if kw(p0, "CURSor") => match curs_cmd(parts, trim(arg), query) {

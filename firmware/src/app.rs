@@ -264,10 +264,12 @@ pub struct App {
     pd6_off: bool,
     /// Debounce: raw level, time it last changed, accepted level.
     pd6_raw: (bool, u64, bool),
-    /// WAV:POINts (0 SCReen, u32::MAX MAXimum, else n) and WAV:FORMat WORD
-    /// (scope_wav.rs; RAM only, as the other host settings).
+    /// WAV:POINts (0 SCReen, u32::MAX MAXimum, else n), WAV:FORMat WORD and
+    /// WAV:SOURce CHANnel2 (scope_wav.rs; RAM only, as the other host
+    /// settings).
     pub wav_points: u32,
     pub wav_word: bool,
+    pub wav_ch2: bool,
     /// Debug: max duration (us) of scope poll / measurements / draw.
     pub prof: [u32; 3],
     persist_next: u64,
@@ -751,6 +753,7 @@ impl App {
             pd6_since: None,
             wav_points: 0,
             wav_word: false,
+            wav_ch2: false,
             prof: [0; 3],
             persist_next: 0,
             kp_target: 0,
@@ -5501,9 +5504,13 @@ impl App {
             self.host_scope = true;
             self.update_rails(clk);
         }
-        // The cursors: no acquisition setting of their own (scope_page.rs).
+        // The cursors and CH2 on / off: no acquisition setting of their own
+        // (scope_page.rs, app_ch2.rs).
         if let Some(r) = self.scpi_curs(cmd, out) {
             return r;
+        }
+        if let C::Ch2Disp(on) = cmd {
+            return self.scpi_ch2_disp(clk, on, out);
         }
         let sc0 = sc;
         let reply = match cmd {
@@ -5725,6 +5732,14 @@ impl App {
                 self.wav_word = w;
                 None
             }
+            C::WavSource(Some(c2)) => {
+                self.wav_ch2 = c2;
+                None
+            }
+            C::WavSource(None) => {
+                out.put_bytes(if self.wav_ch2 { b"CHAN2" } else { b"CHAN1" });
+                Some(())
+            }
             C::WavPoints(None) | C::WavFormat(None) | C::TrigStatus | C::AcqSrate | C::ChOffs(None) => {
                 crate::scope_wav::query(self, cmd, out);
                 Some(())
@@ -5861,7 +5876,7 @@ impl App {
             // during a 38400 S/s disk session = late 25, max_lat 21.1 us at
             // lat_pc Gen::apply, 29 samples lost in 10 s.
             self.gen_set(g);
-        } else if !matches!(cmd, C::Meas(_) | C::WavData | C::WavPre | C::DbgHwTrig(..) | C::WavPoints(_) | C::WavFormat(_))
+        } else if !matches!(cmd, C::Meas(_) | C::WavData | C::WavPre | C::DbgHwTrig(..) | C::WavPoints(_) | C::WavFormat(_) | C::WavSource(_))
             && reply.is_none()
         {
             self.scope_set(sc, now);

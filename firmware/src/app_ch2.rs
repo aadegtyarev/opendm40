@@ -28,12 +28,69 @@ pub struct Ch2 {
     /// stream): restart it at the next RUN (the samples in between were
     /// thrown away).
     pub frozen: bool,
+    /// The stream (re)started while stopped (CH2 on, the page left and
+    /// back, a lost stream again): the store's samples are not the stored
+    /// record's, whatever their DWT times say (the 21 s wrap). No CH2 for
+    /// the record until the next acquisition (`ch2_drain`).
+    stale: bool,
     /// The next `ch2_lost` starts the stream again at once (a function
     /// change from the Display tab's V / A), not after 2 s.
     pub quick: bool,
     /// Vertical position: the zero row - 140 (rows of the 280-row model,
     /// as CH1's `Settings::pos`; the '2' marker, scope_ui::CH2_LEVEL).
     pub pos: i16,
+}
+
+/// The times of the last frame's columns (`ch2_rows`), for WAV:DATA? of
+/// the screen with source CHANnel2. SRAM .sram_bss (zero = none at reset),
+/// not the App in the TCM (the stack's headroom).
+#[cfg_attr(target_os = "none", link_section = ".sram_bss")]
+static mut COLS: Cols = Cols::NONE;
+
+fn cols() -> &'static mut Cols {
+    // SAFETY: main loop only (the frame's render and SCPI dispatch).
+    unsafe { &mut *core::ptr::addr_of_mut!(COLS) }
+}
+
+/// The DWT times of a frame's engine columns (`Cols::at`): `kind` 0 none,
+/// 1 the live roll (`t` the end of the newest column, `step` cycles per
+/// column), 2 a window of the stored record (`t` its first sample, `step`
+/// cycles per sample, `n` samples).
+#[derive(Clone, Copy)]
+struct Cols {
+    kind: u8,
+    t: u32,
+    step: f32,
+    n: u32,
+}
+
+impl Cols {
+    const NONE: Cols = Cols { kind: 0, t: 0, step: 0.0, n: 0 };
+
+    /// Engine column `i`: its start (DWT) and length (cycles, > 0); None
+    /// where it has no time (a roll column beyond ~10 s back: older than
+    /// the store anyway, and the DWT wrap).
+    fn at(&self, i: usize) -> Option<(u32, f32)> {
+        let n = self.n as usize;
+        match self.kind {
+            1 => {
+                let back = (scope::COLS - i) as f32 * self.step;
+                (back < 2e9).then(|| (self.t.wrapping_sub(back as u32), self.step))
+            }
+            // The column's samples as the screen renders them (a frame
+            // spans < 2^31 cycles: offsets in f32, ~1 us error at most).
+            2 => {
+                let (a, b) = if n >= scope::COLS {
+                    ((i * n / scope::COLS) as f32, ((i + 1) * n / scope::COLS).max(i * n / scope::COLS + 1) as f32)
+                } else {
+                    let kn = (n - 1) as f32 / (scope::COLS - 1) as f32;
+                    (i as f32 * kn, (i as f32 + 1.0) * kn)
+                };
+                Some((self.t.wrapping_add((a * self.step) as u32), ((b - a) * self.step).max(1.0)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// CH2's highest stream rate (S/s): the 38 400 rung at 2 ms/div and
@@ -46,7 +103,7 @@ pub struct Ch2 {
 pub const CH2_MAX_FS: u32 = 38_400;
 
 impl Ch2 {
-    pub const NEW: Ch2 = Ch2 { on: false, live: false, fs: 0, vdiv: 0.0, retry_at: 0, frozen: false, quick: false, pos: 0 };
+    pub const NEW: Ch2 = Ch2 { on: false, live: false, fs: 0, vdiv: 0.0, retry_at: 0, frozen: false, stale: false, quick: false, pos: 0 };
 }
 
 /// The CH2 V/div label ("1.5V", "200mA").
@@ -119,6 +176,7 @@ impl App {
         scope_ch2::store().reset(c0, real, sc);
         self.ch2.live = true;
         self.ch2.frozen = false;
+        self.ch2.stale = !self.scope.acquiring();
         self.ch2.fs = fs;
         if self.sp.popup == crate::scope_ui::Popup::Mf(1) && was != (self.ch2.vdiv, a.amps) {
             // The Display tab open (a function change over SCPI / BT): its
@@ -173,7 +231,27 @@ impl App {
             st.restart();
             self.ch2.frozen = false;
         }
+        self.ch2.stale = false;
         crate::logger::wave::drain_ts(&mut |ts, raw| st.push(ts, raw));
+    }
+
+    /// CHANnel2:DISPlay (App::scpi): CH2 on / off as MF > Display; the
+    /// Wave view (the DMM is its channel) and, for ON, a function without
+    /// CH2 (`ch2_why`, the page's toast) are "Settings conflict". True: a
+    /// reply (the query).
+    #[inline(never)] // region B: SCPI, also while CH2 streams (no .cold)
+    pub(super) fn scpi_ch2_disp(&mut self, clk: &mut Clock, on: Option<bool>, out: &mut crate::scpi::Scpi) -> bool {
+        let Some(on) = on else {
+            out.put_bytes(if self.ch2.on { b"1" } else { b"0" });
+            return true;
+        };
+        if on == self.ch2.on {
+        } else if self.scope.wave_on() || (on && self.ch2_why().is_some()) {
+            out.set_err("Settings conflict");
+        } else {
+            self.ch2_set(clk, on);
+        }
+        false
     }
 
     /// Trigger source DMM picked with CH2 off (SCPI, the Trigger tab): CH2
@@ -327,12 +405,30 @@ impl App {
     /// centre row at the CH2 V/div): from the stored record's time
     /// (`Scope::rec_time`, the frame's offset in it), or the live roll's
     /// (`roll_time`). Columns without CH2 samples (a zoomed-out frame,
-    /// before the store) stay empty.
+    /// before the store) stay empty; all of them while the store is not the
+    /// stored record's (`stale`). The columns' times stay in `cols`
+    /// (`ch2_screen`).
     pub(super) fn ch2_rows(&self, f: &scope::Frame, out: &mut [(i16, i16); 400]) {
         *out = [crate::scope_ui::EMPTY; 400];
-        if !self.ch2.on || self.ch2.vdiv <= 0.0 || self.scope.wave_on() {
+        *cols() = Cols::NONE;
+        if !self.ch2_wav_ok() || self.ch2.stale {
             return;
         }
+        let cs = if f.cols.is_some() {
+            let Some((end, per_col)) = self.scope.roll_time() else { return };
+            Cols { kind: 1, t: end, step: per_col, n: 0 }
+        } else {
+            let n = f.data.len();
+            let Some((t0, step)) = self.scope.rec_time() else { return };
+            let rec = self.scope.record();
+            let Some(off) = rec.offset_of(&f.data) else { return };
+            if n < 2 {
+                return;
+            }
+            // The frame's first sample (its offset in f64: a long record).
+            Cols { kind: 2, t: t0.wrapping_add((off as f64 * step as f64) as u64 as u32), step, n: n as u32 }
+        };
+        *cols() = cs;
         let st = scope_ch2::store();
         let k = 141.0 / (4.0 * self.ch2.vdiv);
         let z = 140.0 + self.ch2.pos as f32;
@@ -340,42 +436,60 @@ impl App {
         // Columns left to right (rising times): one anchor search per frame
         // and f32 maths per column (`Store::span_run`).
         let mut run = st.run();
-        let mut put = |i: usize, t0: u32, len: f32| {
-            if let Some((lo, hi)) = st.span_run(&mut run, t0, len) {
+        for (i, o) in out.iter_mut().enumerate() {
+            if let Some((lo, hi)) = cs.at(i).and_then(|(t0, len)| st.span_run(&mut run, t0, len)) {
                 let (a, b) = (row(hi), row(lo));
-                out[i] = (a.min(b), a.max(b));
+                *o = (a.min(b), a.max(b));
             }
-        };
-        if f.cols.is_some() {
-            let Some((end, per_col)) = self.scope.roll_time() else { return };
-            for i in 0..scope::COLS {
-                // Beyond ~10 s back: older than the store anyway (and the
-                // DWT wrap).
-                let back = (scope::COLS - i) as f32 * per_col;
-                if back < 2e9 {
-                    put(i, end.wrapping_sub(back as u32), per_col);
-                }
-            }
-            return;
         }
-        let n = f.data.len();
-        let Some((t0, step)) = self.scope.rec_time() else { return };
-        let rec = self.scope.record();
-        let Some(off) = rec.offset_of(&f.data) else { return };
-        if n < 2 {
-            return;
+    }
+
+    /// CH2 can be read over WAVeform: shown on the MCX page (not the Wave
+    /// view, where the DMM is the record itself) with a stream started
+    /// once (its scale known).
+    pub fn ch2_wav_ok(&self) -> bool {
+        self.ch2.on && self.ch2.vdiv > 0.0 && !self.scope.wave_on()
+    }
+
+    /// WAV:DATA? of the screen with source CHANnel2: `put(column, value)`
+    /// for the 400 engine columns of the last frame, the value the middle
+    /// of the lowest and the highest CH2 code the screen draws there
+    /// (`ch2_rows`) as `scope_ch2::wire`, 0 where the column has no CH2
+    /// sample. False (nothing put): CH2 not readable (`ch2_wav_ok`).
+    pub fn ch2_screen(&self, put: &mut dyn FnMut(usize, u16)) -> bool {
+        if !self.ch2_wav_ok() {
+            return false;
         }
-        // The frame's first sample; the columns' offsets from it in f32
-        // (a frame spans < 2^31 cycles: ~1 us error at most).
-        let t0 = t0.wrapping_add((off as f64 * step as f64) as u64 as u32);
-        let kn = (n - 1) as f32 / (scope::COLS - 1) as f32;
+        let st = scope_ch2::store();
+        let mut run = st.run();
         for i in 0..scope::COLS {
-            let (a, b) = if n >= scope::COLS {
-                ((i * n / scope::COLS) as f32, ((i + 1) * n / scope::COLS).max(i * n / scope::COLS + 1) as f32)
-            } else {
-                (i as f32 * kn, (i as f32 + 1.0) * kn)
-            };
-            put(i, t0.wrapping_add((a * step) as u32), ((b - a) * step).max(1.0));
+            let c = cols().at(i).and_then(|(t0, len)| st.codes_run(&mut run, t0, len));
+            put(i, c.map_or(0, |(lo, hi)| scope_ch2::wire((lo as i32 + hi as i32) / 2)));
         }
+        true
+    }
+
+    /// WAV:DATA? / PREamble? of the record with source CHANnel2: the CH2
+    /// samples taken within the stopped CH1 record's span (`Scope::rec_time`;
+    /// the store froze with it): the first one's index in the store, the
+    /// count, its time from the record's time zero (`record_info`) and the
+    /// sample period, s. The times are the store's (the stamps less
+    /// `scope_ch2::lag_us`), as the screen draws them. None: CH2 not
+    /// readable, running, the stream restarted since the record (`stale`),
+    /// a record without a time (a comparator record) or no CH2 sample in it.
+    pub fn ch2_record(&self) -> Option<(u64, usize, f32, f32)> {
+        if !self.ch2_wav_ok() || self.scope.s.run || self.ch2.stale {
+            return None;
+        }
+        let (t0, step) = self.scope.rec_time()?;
+        let len = self.scope.record().len();
+        let span = len as f32 * step;
+        let t1 = t0.wrapping_add((len as f64 * step as f64) as u64 as u32);
+        let st = scope_ch2::store();
+        let (ia, n, before) = st.window(t1, span)?;
+        let hz = crate::clock::HCLK_HZ as f32;
+        // The record's end from its time zero, less the sample's lead.
+        let end = (len - self.scope.record_info().1.min(len)) as f32 * step;
+        Some((ia, n, (end - before) / hz, st.period() / hz))
     }
 }

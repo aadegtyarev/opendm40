@@ -46,7 +46,7 @@ the function USB reads, and the same as one set by touch.
   block: `#`, one digit n, n digits of length, the data, then `\n`
   (`#3400` followed by 400 bytes). A block query must be the only query in
   its message; otherwise it is refused with `Query error`. Exception: the
-  400-byte `WAVeform:DATA?` (SCReen, BYTE) joins other replies.
+  400-byte `WAVeform:DATA?` of CH1 (SCReen, BYTE) joins other replies.
 - **Numbers in replies** are in SCPI NR3 with 7 significant digits:
   `+1.234567E-03`, in SI units (V, A, ohm, F, Hz, s, W). Two special values:
   `+9.90000000E+37` is an overload (OL on the screen), `+9.91000000E+37`
@@ -560,18 +560,19 @@ and `MEASure:POWer?` then give the real power P in W.
 | `TRIGger[:EDGE]:SLOPe[?]` | `POSitive` or `NEGative` | `POS` or `NEG` | both |
 | `TRIGger:SWEep[?]` | `AUTO`, `NORMal` or `SINGle` | `AUTO`, `NORM` or `SING` | both |
 | `TRIGger[:EDGE]:SOURce[?]` | `CHANnel1`, `GENerator` (the generator's output, computed from its timers: edge only, no wire needed) or `CHANnel2` (the multimeter channel: edge only, the level on its scale; turns CH2 on, `Settings conflict` where the DMM function has no CH2) | `CHAN1`, `GEN` or `CHAN2` | both |
+| `CHANnel2:DISPlay[?]` | `ON` or `OFF` (`1` / `0`): CH2, the multimeter input as the second trace (MF > Display > CH2); `Settings conflict` in the Wave view, and for `ON` where CH2 cannot run (the page's toast): only V (also mV) and AC A (also mA / µA), not with AC+DC or AUTO coupling, not the power meter, not a function without an AD2 stream, not while recording | `1` or `0` | both |
 | `GENerator:DISPlay[?]` | `ON` or `OFF` (`1` / `0`): the GEN trace (the generator's output) on the scope page | `1` or `0` | both |
 | `GENerator:SCALe[?]` | V/div of the GEN trace, 0.001 .. 10000 (1-2-5 steps); CHANnel1's V/div until it is set | `+1.000000E+00` | both |
-| `ACQuire:SRATe?` | | Sample rate, S/s: `+5.000000E+07`; stopped, the stored record's, also after a zoom (1 / the record preamble's xinc; the screen preamble's xinc follows the shown timebase) | both |
+| `ACQuire:SRATe?` | | Sample rate, S/s: `+5.000000E+07`; stopped, the stored record's, also after a zoom (1 / the record preamble's xinc; the screen preamble's xinc follows the shown timebase). CH1's, also with `WAVeform:SOURce CHANnel2` | both |
 | `SCOPe:MEASure:VPP?` | | Peak-to-peak, V | both |
 | `SCOPe:MEASure:VAVG?` | | Mean, V | both |
 | `SCOPe:MEASure:VRMS?` | | RMS, V | both |
 | `SCOPe:MEASure:FREQuency?` | | Frequency, Hz | both |
-| `WAVeform:SOURce[?]` | `CHANnel1` | `CHAN1` | both |
+| `WAVeform:SOURce[?]` | `CHANnel1` or `CHANnel2` (the multimeter channel, see notes) | `CHAN1` or `CHAN2` | both |
 | `WAVeform:FORMat[?]` | `BYTE` (default) or `WORD` | `BYTE` or `WORD` | both |
 | `WAVeform:POINts[?]` | `SCReen` (default), `MAXimum` or `<n>` | points of the next `WAVeform:DATA?` | both |
 | `WAVeform:PREamble?` | | `format,type,points,count,xinc,xorig,xref,yinc,yorig,yref` | both |
-| `WAVeform:DATA?` | | block: `#3400` and 400 bytes for SCReen + BYTE | both (see notes) |
+| `WAVeform:DATA?` | | block: `#3400` and 400 bytes for CH1's SCReen + BYTE | both (see notes) |
 
 - Scope commands turn the scope on if it is off; the meter's screen shows
   the same settings.
@@ -601,8 +602,9 @@ and `MEASure:POWer?` then give the real power P in W.
   `STOP`); while it runs the reply is `#10` with `Settings conflict`. Over
   USB a reply of any length is sent (a full WORD record is up to 512 KiB);
   over Bluetooth at most 6 kB.
-- Only the SCReen + BYTE reply may be combined with other queries in one
-  message.
+- Only CH1's SCReen + BYTE reply may be combined with other queries in one
+  message (with `WAVeform:SOURce CHANnel2` every reply is a block of its
+  own).
 - `TIMebase:OFFSet` is the trigger position the T marker shows (a drag of
   it does the same); a timebase change keeps the marker's place on the
   screen, so the offset scales with it. Stopped, the record is panned as by
@@ -611,6 +613,22 @@ and `MEASure:POWer?` then give the real power P in W.
   screen it was stopped on (a roll record: its newest screen), so the
   screen's time axis goes on across the STOP. Pans do not move the time
   zero (the preamble, Save CSV): the same offset shows the same window.
+- `WAVeform:SOURce CHANnel2`: the multimeter channel (needs `CHANnel2:DISPlay
+  ON`, not the Wave view), in its unit (V, or A in AC A), on CH1's time
+  axis. `SCReen`: per column the middle of the CH2 samples the screen draws
+  there, `0` in a column without one (CH2 is slower than the scope: up to
+  38.4 k samples/s). The record (stopped): the CH2 samples taken within the
+  stored CH1 record's span, at CH2's own rate (the preamble's xinc;
+  `ACQuire:SRATe?` stays CH1's; xorig from CH1's time zero). The data are
+  16-bit codes offset by 32768, `1` .. `65535` (yref `32768`); `BYTE` sends
+  their high byte (`1` .. `255`, yref `128`). The times are those the
+  screen draws CH2 at (its sample stamps less the DMM's conversion lag, 0
+  unless set with `DBG:CH2:LAG` in the developer image). CH2 off or not
+  readable: `#10` with `Settings conflict` (the preamble an empty line,
+  `WAVeform:POINts?` 0); the record also while the scope runs and after
+  CH2's stream started again while stopped (CH2 turned on, the scope page
+  left and back; the stopped screen then has no CH2 sample either): its
+  samples are not the record's.
 
 ### Scope cursors
 

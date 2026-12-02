@@ -12,6 +12,17 @@
 //!     DMM jacks) = (data - yref) * yinc + yorig. The screen's x:
 //!     Scope::screen_time (stopped: the window a pan shows).
 //!
+//! WAV:SOURce CHANnel2: the DMM channel (app_ch2.rs), in its SI (V or A),
+//! on CH1's time axis. The screen: per column the middle of the CH2 codes
+//! the screen draws there (`App::ch2_screen`); the record: the CH2 samples
+//! taken within the stopped CH1 record's span at CH2's own rate
+//! (`App::ch2_record`). The data are the stored codes (raw >> 3, 16 bit)
+//! as unsigned `scope_ch2::wire` values, yref 32768 (BYTE: the high byte,
+//! yref 128; `Store::wire_scale`), 0 = no CH2 sample in that screen
+//! column. Always a block of its own (`is_block`, `data`). CH2 not
+//! readable: "Settings conflict", an empty block (`#10`) and an empty
+//! preamble line.
+//!
 //! The record lives in the scope buffer (scope::BUF, up to scope::CAP
 //! samples = 88 KB as words) and is only consistent while the scope is
 //! stopped: STOP, a Single sweep after its trigger, or DIGitize. Reading
@@ -30,6 +41,7 @@
 
 use crate::app::App;
 use crate::scope;
+use crate::scope_ch2;
 use crate::scpi::{Cmd, Scpi};
 
 /// What `fill` reads: the record (`rec`, every `stride`-th sample) or the
@@ -42,10 +54,14 @@ struct Src {
     n: usize,
     word: bool,
     screen: bool,
+    /// CH2's record (`ch2_base`: the store's index of point 0) instead of
+    /// CH1's.
+    ch2: bool,
+    ch2_base: u64,
 }
 
 #[cfg_attr(target_os = "none", link_section = ".sram_bss")]
-static mut SRC: Src = Src { rec: crate::pack10::Codes::EMPTY, stride: 0, n: 0, word: false, screen: false };
+static mut SRC: Src = Src { rec: crate::pack10::Codes::EMPTY, stride: 0, n: 0, word: false, screen: false, ch2: false, ch2_base: 0 };
 
 /// The last frame's 400 screen columns, mean 10-bit codes (App::scope_poll).
 #[cfg_attr(target_os = "none", link_section = ".sram_bss")]
@@ -66,6 +82,7 @@ pub fn screen() -> &'static mut [u16; scope::COLS] {
 
 /// Bytes `off..off + out.len()` of the block's data part. Per USB packet
 /// of a streamed reply (its own section, as when this module was .cold).
+/// Not the CH2 screen (`data` puts it in place).
 #[cfg_attr(target_os = "none", link_section = ".text.scope_wav_fill")]
 fn fill(off: usize, out: &mut [u8]) {
     let s = src();
@@ -76,14 +93,16 @@ fn fill(off: usize, out: &mut [u8]) {
             *o = 0;
             continue;
         }
-        let c = if s.screen {
-            screen()[k]
+        let c = if s.ch2 {
+            scope_ch2::wire(scope_ch2::store().code(s.ch2_base + (k * s.stride.max(1)) as u64) as i32)
+        } else if s.screen {
+            screen()[k] & 0x3FF
         } else {
             let i = k * s.stride.max(1);
-            if i < s.rec.len() { s.rec.at(i) } else { 0 }
-        } & 0x3FF;
+            if i < s.rec.len() { s.rec.at(i) & 0x3FF } else { 0 }
+        };
         *o = if !s.word {
-            (c >> 2) as u8
+            if s.ch2 { scope_ch2::wire_byte(c) } else { (c >> 2) as u8 }
         } else if p & 1 == 0 {
             c as u8
         } else {
@@ -111,7 +130,9 @@ fn record(app: &App) -> crate::pack10::Codes {
 /// Points the next WAV:DATA? holds.
 fn points(app: &App) -> usize {
     if app.wav_points == 0 {
-        scope::COLS
+        if app.wav_ch2 && !app.ch2_wav_ok() { 0 } else { scope::COLS }
+    } else if app.wav_ch2 {
+        app.ch2_record().map_or(0, |r| decimate(r.1, app.wav_points).1)
     } else {
         decimate(record(app).len(), app.wav_points).1
     }
@@ -143,24 +164,37 @@ pub fn query(app: &App, cmd: Cmd, out: &mut Scpi) {
                 _ => b"WAIT",
             }
         }),
-        // Stopped with a stored record: its rate (what WAV:PRE? x increment,
-        // the screen and Save CSV use), not the timebase shown after a zoom
-        // (#158).
+        // Stopped with a stored record: its rate (what CH1's WAV:PRE? x
+        // increment, the screen and Save CSV use), not the timebase shown
+        // after a zoom (#158). CH1's also with WAV:SOURce CHANnel2: CH2's
+        // spacing is its own record preamble's xinc.
         Cmd::AcqSrate => out.put_f32(if record(app).is_empty() { sc.sample_rate() } else { sc.record_info().0 } as f32),
         _ => out.put_f32(-(sc.s.pos as f32) * 4.0 * sc.vdiv() / 141.0),
     }
 }
 
-/// WAV:PREamble? (module doc).
+/// WAV:PREamble? (module doc); nothing (an empty line, "Settings
+/// conflict"): source CHANnel2 not readable.
 #[inline(never)] // region B: polled while the Wave view streams
 pub fn preamble(app: &App, out: &mut Scpi) {
     let sc = &app.scope;
-    let word = app.wav_word;
+    let (word, c2) = (app.wav_word, app.wav_ch2);
+    if c2 && !app.ch2_wav_ok() {
+        out.set_err("Settings conflict");
+        return;
+    }
     let (ty, n, xinc, xorig) = if app.wav_points == 0 {
         // The screen: 10 divisions, the trigger at column hpos (stopped:
         // the window of the stored record shown).
         let (t0, xinc) = sc.screen_time();
         (0, scope::COLS, xinc, t0)
+    } else if c2 {
+        let Some((_, cnt, t0, dt)) = app.ch2_record() else {
+            out.set_err("Settings conflict");
+            return;
+        };
+        let (stride, n) = decimate(cnt, app.wav_points);
+        (2, n, stride as f32 * dt, t0)
     } else {
         let rec = record(app);
         let (stride, n) = decimate(rec.len(), app.wav_points);
@@ -168,13 +202,17 @@ pub fn preamble(app: &App, out: &mut Scpi) {
         let dt = if fs > 0 { 1.0 / fs as f32 } else { 0.0 };
         (2, n, stride as f32 * dt, -(t0 as f32) * dt)
     };
-    // Volts per code over 1000 codes (f32: a one-code difference near
-    // yorig would lose ~5 digits of the slope).
-    // BYTE: a byte stands for codes 4b .. 4b + 3; yorig is the middle of
-    // them (code 1.5), not code 0 (1.5 codes low on average, #130).
-    let c0 = sc.volts(0.0);
-    let k1 = (sc.volts(1000.0) - c0) / 1000.0;
-    let (k, y0) = if word { (k1, c0) } else { (4.0 * k1, c0 + 1.5 * k1) };
+    let (k, y0, yref) = if c2 {
+        scope_ch2::store().wire_scale(word)
+    } else {
+        // Volts per code over 1000 codes (f32: a one-code difference near
+        // yorig would lose ~5 digits of the slope).
+        // BYTE: a byte stands for codes 4b .. 4b + 3; yorig is the middle of
+        // them (code 1.5), not code 0 (1.5 codes low on average, #130).
+        let c0 = sc.volts(0.0);
+        let k1 = (sc.volts(1000.0) - c0) / 1000.0;
+        if word { (k1, c0, 0) } else { (4.0 * k1, c0 + 1.5 * k1, 0) }
+    };
     out.put_bytes(if word { b"1,".as_slice() } else { b"0,".as_slice() });
     out.put_u32(ty);
     out.put_bytes(b",");
@@ -187,14 +225,15 @@ pub fn preamble(app: &App, out: &mut Scpi) {
     out.put_f32(k);
     out.put_bytes(b",");
     out.put_f32(y0);
-    out.put_bytes(b",0");
+    out.put_bytes(b",");
+    out.put_u32(yref);
 }
 
 /// The reply has to be a block of its own (not joined with other replies
-/// of a message): every WAV:DATA? except the 405-byte SCReen + BYTE one.
+/// of a message): every WAV:DATA? except CH1's 405-byte SCReen + BYTE one.
 #[inline(always)] // main.rs per SCPI command: no call into region C
 pub fn is_block(app: &App) -> bool {
-    app.wav_points != 0 || app.wav_word
+    app.wav_points != 0 || app.wav_word || app.wav_ch2
 }
 
 /// The reply in flight reads the scope buffer (`Scope::host_read` while it
@@ -211,9 +250,26 @@ pub fn reads_record() -> bool {
 pub fn data(app: &mut App, port: &mut dyn crate::bt::ScpiPort, scpi: &mut Scpi) {
     let s = src();
     s.word = app.wav_word;
+    s.ch2 = app.wav_ch2;
     if app.wav_points == 0 {
         s.screen = true;
         s.n = scope::COLS;
+        if s.ch2 && !app.ch2_wav_ok() {
+            scpi.set_err("Settings conflict");
+            s.n = 0;
+        }
+    } else if s.ch2 {
+        // CH2's samples within the stopped record (none while running).
+        s.screen = false;
+        let r = app.ch2_record();
+        if r.is_none() {
+            scpi.set_err("Settings conflict");
+        }
+        let (ia, cnt) = r.map_or((0, 0), |r| (r.0, r.1));
+        let (stride, n) = decimate(cnt, app.wav_points);
+        s.ch2_base = ia;
+        s.stride = stride;
+        s.n = n;
     } else {
         let rec = record(app);
         if app.scope.s.run {
@@ -246,9 +302,24 @@ pub fn data(app: &mut App, port: &mut dyn crate::bt::ScpiPort, scpi: &mut Scpi) 
     h[2..2 + nd].copy_from_slice(&d[k..]);
     let hn = 2 + nd;
     if hn + len <= crate::usbtmc::RSP_MAX {
+        // CH2's screen: computed here from the store (always in place).
+        let (c2s, word) = (s.screen && s.ch2 && s.n > 0, s.word);
+        let app: &App = app;
         port.respond_with(&mut |b| {
             b[..hn].copy_from_slice(&h[..hn]);
-            fill(0, &mut b[hn..hn + len]);
+            if c2s {
+                let d = &mut b[hn..hn + len];
+                app.ch2_screen(&mut |i, v| {
+                    if word {
+                        d[2 * i] = v as u8;
+                        d[2 * i + 1] = (v >> 8) as u8;
+                    } else {
+                        d[i] = scope_ch2::wire_byte(v);
+                    }
+                });
+            } else {
+                fill(0, &mut b[hn..hn + len]);
+            }
             Some(hn + len)
         });
     } else if port.respond_stream(&h[..hn], len, fill) {

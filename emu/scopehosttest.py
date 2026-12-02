@@ -2,7 +2,9 @@
 """opendm40 scope host commands in the emulator: TIMebase:OFFSet (running:
 the trigger position; stopped: a pan of the stored record) against the
 scope input model's sine, read back through WAV:PREamble? / WAV:DATA?; the
-CUR tab's cursors (CURSor:*) against the screen (DBG:LCD?).
+CUR tab's cursors (CURSor:*) against the screen (DBG:LCD?); CH2, the
+multimeter channel (CHANnel2:DISPlay, WAVeform:SOURce CHANnel2), against
+the DMM input model's sine of the same frequency and phase as CH1's.
 
   cd firmware && ./build.sh --dev
   emu/scopehosttest.py --app firmware/dm40_opendm40_v<version>-dev.bin \\
@@ -47,7 +49,24 @@ Checks (USBTMC over USB/IP; the input a 1 kHz sine, 1 Vpp, the trigger on
     MODE MAN as the CUR tab (MODE MAN keeps the amplitude cursors);
     CAX = CBX: IXDELta? 9.91E37; stopped, after a pan, CAX? = TIM:OFFS? +
     (234 - 195) columns and a set snaps on the shown window's axis.
-  With --shots DIR: PNG screenshots of the cursor steps.
+  * CH2 (a second emulator: CH1 a 50 Hz sine of 2 Vpp, the DMM jacks
+    1.0 V rms 50 Hz in phase with it, AC V, 10 ms/div): WAV:SOURce CHANnel2
+    with CH2 off is "#10" + "Settings conflict" (the preamble too:
+    (an empty line), WAV:POINts? 0; CHANnel2:DISPlay ON; the screen (WORD
+    and BYTE) is the DMM's sine (50 Hz, 2.83 Vpp, its level 0 V over whole
+    periods within 2 % of Vpp) with few 0 (no sample) columns; running,
+    WAV:POINts MAX is "#10" / an empty preamble + "Settings conflict",
+    WAV:POINts? 0; DIGitize: the CH2 record (WORD, BYTE = its high bytes,
+    WAV:POINts 1000 = every stride-th word; WAV:POINts? its preamble's
+    count) is the DMM's sine at CH2's rate (the preamble's xinc) and level,
+    within the CH1 record's span; its rising crossings against CH1's (the
+    same time zero): the lag the model's AD2 filter adds, at most 1.5 CH2
+    samples + 50 us, printed; the stopped screen of both channels agrees
+    with it; CHANnel2:DISPlay OFF: "#10" again, WAV:POINts? 0; ON again
+    while stopped: no CH2 record (a new stream) and no CH2 sample on the
+    screen; CHANnel2:DISPlay ON in ohms and in the Wave view: "Settings
+    conflict", CHANnel2:DISPlay? 0.
+  With --shots DIR: PNG screenshots of the cursor steps and of CH2.
 The comparator trigger is switched off (DBG:HWTRIG:ENABLE 0, as wavtest.py).
 Exit status 0 = all passed.
 """
@@ -66,13 +85,14 @@ ap.add_argument('--port', type=int, default=24150, help='USB/IP port (default 24
 ap.add_argument('--mips', default='200')
 for o in ('--base', '--otp', '--uid', '--disk'):
     ap.add_argument(o, help='passed to run.py')
-ap.add_argument('--shots', help='directory for PNG screenshots of the cursor steps')
+ap.add_argument('--shots', help='directory for PNG screenshots of the cursor and CH2 steps')
+ap.add_argument('--part', choices=('all', 'scope', 'ch2'), default='all',
+                help='scope: TIMebase:OFFSet and the cursors (1 kHz); ch2: CH2 (50 Hz, the DMM input); default both')
 A = ap.parse_args()
 os.environ['USBIP_PORT'] = str(A.port)
 sys.path.insert(0, HERE)
 import usbip_client as uc  # noqa: E402
 
-HZ, VPP = 1000.0, 1.0
 FAIL = []
 
 
@@ -82,17 +102,25 @@ def check(ok, what):
         FAIL.append(what)
 
 
-if uc.port_busy(A.port):
-    sys.exit('scopehosttest: port %d is in use (another emulator?)' % A.port)
-tag = 'scopehost-%d' % A.port
-cmd = [sys.executable, os.path.join(HERE, 'run.py'), 'fwrs', '--mips', A.mips, '--app', A.app,
-       '--usbip', '0.01', '--usbip-port', str(A.port), '--run-for', '3000',
-       '--name', tag, '--log', os.path.join(HERE, 'out', tag + '.log'),
-       '--scope', 'sine,%g,%g' % (HZ, VPP)]
-for o in ('base', 'otp', 'uid', 'disk'):
-    if getattr(A, o):
-        cmd += ['--' + o, getattr(A, o)]
-emu = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True)
+def start(scope, dmm=None):
+    """run.py on the USB/IP port with the scope input `scope` and the DMM
+    jacks `dmm` (run.py --scope / --dmm specs)."""
+    for _ in range(30):
+        if not uc.port_busy(A.port):
+            break
+        time.sleep(1)
+    else:
+        sys.exit('scopehosttest: port %d is in use (another emulator?)' % A.port)
+    tag = 'scopehost-%d' % A.port
+    cmd = [sys.executable, os.path.join(HERE, 'run.py'), 'fwrs', '--mips', A.mips, '--app', A.app,
+           '--usbip', '0.01', '--usbip-port', str(A.port), '--run-for', '3000',
+           '--name', tag, '--log', os.path.join(HERE, 'out', tag + '.log'), '--scope', scope]
+    if dmm:
+        cmd += ['--dmm', dmm]
+    for o in ('base', 'otp', 'uid', 'disk'):
+        if getattr(A, o):
+            cmd += ['--' + o, getattr(A, o)]
+    return subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def block(b):
@@ -260,6 +288,18 @@ def lines(counts, least):
     return sorted(k for k, n in counts.items() if n >= least)
 
 
+def scope_page(t):
+    """The scope page on the screen (the scope commands run the scope behind
+    the meter's page; CH2 streams on the page only): MENU, the Oscilloscope
+    tile (as wavtest.py)."""
+    t.w('DBG:KEY 0')
+    t.until(0.5)
+    t.w('DBG:TAP 341,107')
+    t.until(1.5)
+    view = t.q('DBG:VIEW?')
+    check(view.startswith('Oscilloscope'), 'the scope page shown (%s)' % view)
+
+
 def cursor_checks(t):
     px = 1e-3 / 39  # s per graph column at 1 ms/div
     row = 4 * 0.2 / 141  # V per row at 0.2 V/div
@@ -270,14 +310,7 @@ def cursor_checks(t):
     def errs():
         e = t.err()
         return e
-    # The scope page on the screen (the scope commands run the scope behind
-    # the meter's page): MENU, the Oscilloscope tile (as wavtest.py).
-    t.w('DBG:KEY 0')
-    t.until(0.5)
-    t.w('DBG:TAP 341,107')
-    t.until(1.5)
-    view = t.q('DBG:VIEW?')
-    check(view.startswith('Oscilloscope'), 'the scope page shown (%s)' % view)
+    scope_page(t)
     check(t.q('CURS:MODE?') == 'OFF' and t.q('CURS:MAN:TYPE?') == 'TIME' and t.q('CURS:MAN:SOUR?') == 'CHAN1',
           'cursors: MODE? OFF, TYPE? TIME, SOUR? CHAN1 at the start')
     t.until(0.5)
@@ -361,6 +394,206 @@ def cursor_checks(t):
     t.w('CURS:MODE OFF')
     t.w('TIM:OFFS 0')
     t.w('RUN')
+
+
+def words(d):
+    return struct.unpack('<%dH' % (len(d) // 2), d)
+
+
+def ch2_volts(p, data):
+    """CH2 data (WORD or BYTE) -> volts per point, None for 0 (no sample)."""
+    codes = words(data) if p['fmt'] == 1 else data
+    return [None if c == 0 else (c - p['yref']) * p['yinc'] + p['yorig'] for c in codes], codes
+
+
+def fit(v, xinc, xorig):
+    """(frequency, Vpp, rising mid crossings in s) of a sine with gaps
+    (None), crossings only between neighbouring samples."""
+    good = [x for x in v if x is not None]
+    lo, hi = min(good), max(good)
+    mid, hyst = (lo + hi) / 2, (hi - lo) * 0.1
+    ups, armed, prev = [], False, None
+    for i, x in enumerate(v):
+        if x is None:
+            prev = None
+            continue
+        if x < mid - hyst:
+            armed = True
+        elif armed and x >= mid and prev is not None:
+            ups.append(xorig + xinc * (i - 1 + (mid - prev) / (x - prev)))
+            armed = False
+        prev = x
+    f = (len(ups) - 1) / (ups[-1] - ups[0]) if len(ups) >= 2 else 0.0
+    return f, hi - lo, ups
+
+
+def level(v, xinc, xorig, ups):
+    """Mean of the samples (None: no sample) between the first and the last
+    rising crossing: whole periods of the sine."""
+    i0, i1 = (int((u - xorig) / xinc) + 1 for u in (ups[0], ups[-1]))
+    good = [x for x in v[i0:i1 + 1] if x is not None]
+    return sum(good) / len(good) if good else float('nan')
+
+
+def lag(ups1, ups2):
+    """Median of CH2's rising crossings less CH1's nearest."""
+    d = sorted(min((u2 - u1 for u1 in ups1), key=abs) for u2 in ups2) if ups1 and ups2 else [float('nan')]
+    return d[len(d) // 2]
+
+
+def ch2_checks(t):
+    """CH2 against the DMM input (1.0 V rms 50 Hz, CH1 the same sine)."""
+    t.w('CONF:VOLT:AC')
+    t.until(2.0)
+    for c in ('CHAN1:COUP DC', 'CHAN1:SCAL 0.5', 'CHAN1:OFFS 0', 'TIM:SCAL 1E-2', 'TIM:OFFS 0', 'TRIG:SWE AUTO',
+              'TRIG:SLOP POS', 'TRIG:LEV 0', 'WAV:POIN SCR', 'WAV:FORM BYTE', 'RUN'):
+        t.w(c)
+    t.until(1.0)
+    scope_page(t)
+    e = t.err()
+    check(e.startswith('0,') and t.q('WAV:SOUR?') == 'CHAN1' and t.q('CHAN2:DISP?') == '0',
+          'CH2 set-up: AC V, 10 ms/div, WAV:SOUR? CHAN1, CHAN2:DISP? 0 (%s)' % e)
+    t.w('WAV:SOUR CHAN2')
+    r = t.qraw('WAV:DATA?')
+    e = t.err()
+    check(t.q('WAV:SOUR?') == 'CHAN2' and r == b'#10\n' and e.startswith('-221,'), 'CH2 off: WAV:DATA? %r, %s' % (r[:8], e))
+    r = t.qraw('WAV:PRE?', timeout=5)
+    e = t.err()
+    check(r == b'\n' and e.startswith('-221,'), 'CH2 off: WAV:PRE? %r (an empty line), %s' % (r[:16], e))
+    check(t.q('WAV:POIN?') == '0', 'CH2 off: WAV:POIN? 0')
+    t.w('CHAN2:DISP ON')
+    t.until(3.0)
+    e = t.err()
+    check(t.q('CHAN2:DISP?') == '1' and e.startswith('0,'), 'CHAN2:DISP ON (%s)' % e)
+    vpp_in = 2 * 2 ** 0.5
+    t.w('WAV:FORM WORD')
+    p = pre(t)
+    v, codes = ch2_volts(p, block(t.qraw('WAV:DATA?')))
+    f, vpp, ups = fit(v, p['xinc'], p['xorig'])
+    lv = level(v, p['xinc'], p['xorig'], ups)
+    nulls = sum(1 for c in codes if c == 0)
+    check(p['fmt'] == 1 and p['type'] == 0 and p['n'] == 400 and p['yref'] == 32768 and len(codes) == 400,
+          'CH2 screen preamble (WORD): %s' % p)
+    check(abs(f - 50) < 1 and abs(vpp - vpp_in) < 0.1 * vpp_in and nulls < 40 and abs(lv) < 0.02 * vpp_in,
+          'CH2 screen (WORD): %.2f Hz, %.3f Vpp (input %.3f), level %+.4f V, %d columns without a sample' % (f, vpp, vpp_in, lv, nulls))
+    t.w('WAV:FORM BYTE')
+    p = pre(t)
+    v, codes = ch2_volts(p, block(t.qraw('WAV:DATA?')))
+    f, vpp, ups = fit(v, p['xinc'], p['xorig'])
+    lv = level(v, p['xinc'], p['xorig'], ups)
+    check(p['yref'] == 128 and abs(f - 50) < 1 and abs(vpp - vpp_in) < 0.1 * vpp_in and abs(lv) < 0.02 * vpp_in,
+          'CH2 screen (BYTE, yref %g): %.2f Hz, %.3f Vpp, level %+.4f V' % (p['yref'], f, vpp, lv))
+    # Running: no CH2 record.
+    t.w('WAV:POIN MAX')
+    r = t.qraw('WAV:DATA?')
+    e = t.err()
+    check(r == b'#10\n' and e.startswith('-221,'), 'running, WAV:POIN MAX: WAV:DATA? %r, %s' % (r[:8], e))
+    r = t.qraw('WAV:PRE?', timeout=5)
+    e = t.err()
+    check(r == b'\n' and e.startswith('-221,'), 'running, WAV:POIN MAX: WAV:PRE? %r (an empty line), %s' % (r[:16], e))
+    check(t.q('WAV:POIN?') == '0', 'running, WAV:POIN MAX: WAV:POIN? 0')
+    t.w('WAV:POIN SCR')
+    t.until(0.5)
+    shot(lcd(t), '4-ch2-running')
+
+    t.w('DIG')
+    check(t.wait_stop(s=20), 'DIGitize ends in STOP')
+    t.w('WAV:FORM WORD')
+    t.w('WAV:POIN MAX')
+    t.w('WAV:SOUR CHAN1')
+    p1 = pre(t)
+    d1 = block(t.qraw('WAV:DATA?', maxlen=1 << 20, timeout=120))
+    v1 = [(c - p1['yref']) * p1['yinc'] + p1['yorig'] for c in words(d1)]
+    f1, vpp1, ups1 = fit(v1, p1['xinc'], p1['xorig'])
+    end1 = p1['xorig'] + p1['n'] * p1['xinc']
+    print('    CH1 record: %d samples at %g S/s, %.2f .. %.2f ms, %.2f Hz, %.3f Vpp' % (p1['n'], 1 / p1['xinc'], p1['xorig'] * 1e3, end1 * 1e3, f1, vpp1), flush=True)
+    t.w('WAV:SOUR CHAN2')
+    p2 = pre(t)
+    d2 = block(t.qraw('WAV:DATA?', maxlen=1 << 20, timeout=120))
+    v2, w2 = ch2_volts(p2, d2)
+    f2, vpp2, ups2 = fit(v2, p2['xinc'], p2['xorig'])
+    fs2 = 1 / p2['xinc']
+    end2 = p2['xorig'] + p2['n'] * p2['xinc']
+    print('    CH2 record: %d samples at %.1f S/s, %.2f .. %.2f ms' % (p2['n'], fs2, p2['xorig'] * 1e3, end2 * 1e3), flush=True)
+    check(p2['type'] == 2 and p2['n'] == len(w2) and 0 not in w2 and any(abs(fs2 - r) < r * 0.01 for r in (1200, 2400, 4800, 9600, 38400)),
+          'CH2 record preamble: type %d, %d points, %.1f S/s, no empty point' % (p2['type'], p2['n'], fs2))
+    check(p2['xorig'] >= p1['xorig'] - p2['xinc'] and end2 <= end1 + p2['xinc'] and p2['n'] >= (end1 - p1['xorig']) * fs2 * 0.9,
+          'CH2 record within the CH1 record\'s span, covering it')
+    lv2 = level(v2, p2['xinc'], p2['xorig'], ups2)
+    check(abs(f2 - 50) < 0.5 and abs(vpp2 - vpp_in) < 0.05 * vpp_in and abs(lv2) < 0.02 * vpp_in,
+          'CH2 record: %.3f Hz, %.3f Vpp (input %.3f), level %+.4f V' % (f2, vpp2, vpp_in, lv2))
+    check(t.q('WAV:POIN?') == str(p2['n']), 'CH2 record: WAV:POIN? = the preamble\'s count (%s)' % t.q('WAV:POIN?'))
+    lg = lag(ups1, ups2)
+    check(abs(lg) <= 1.5 / fs2 + 50e-6, 'CH2 against CH1 (rising crossings, %d / %d): CH2 %.1f us later (CH2 sample %.1f us)' % (len(ups1), len(ups2), lg * 1e6, 1e6 / fs2))
+    t.w('WAV:FORM BYTE')
+    pb = pre(t)
+    db = block(t.qraw('WAV:DATA?', maxlen=1 << 20, timeout=120))
+    vb, _ = ch2_volts(pb, db)
+    lvb = level(vb, pb['xinc'], pb['xorig'], fit(vb, pb['xinc'], pb['xorig'])[2])
+    check(pb['yref'] == 128 and list(db) == [max(1, w >> 8) for w in w2] and abs(lvb) < 0.02 * vpp_in,
+          'CH2 record BYTE: the high bytes of the words (%d), level %+.4f V' % (len(db), lvb))
+    t.w('WAV:FORM WORD')
+    t.w('WAV:POIN 1000')
+    pd = pre(t)
+    dd = words(block(t.qraw('WAV:DATA?', maxlen=1 << 20, timeout=120)))
+    stride = round(pd['xinc'] / p2['xinc'])
+    check(pd['n'] <= 1000 and list(dd) == list(w2[::stride][:pd['n']]) and abs(pd['xorig'] - p2['xorig']) < 1e-9,
+          'CH2 record, WAV:POIN 1000: %d points, every %d-th word' % (pd['n'], stride))
+    t.w('WAV:POIN SCR')
+    t.w('WAV:SOUR CHAN1')
+    ps1 = pre(t)
+    vs1 = [(c - ps1['yref']) * ps1['yinc'] + ps1['yorig'] for c in words(block(t.qraw('WAV:DATA?')))]
+    t.w('WAV:SOUR CHAN2')
+    ps2 = pre(t)
+    vs2, _ = ch2_volts(ps2, block(t.qraw('WAV:DATA?')))
+    _, _, su1 = fit(vs1, ps1['xinc'], ps1['xorig'])
+    _, _, su2 = fit(vs2, ps2['xinc'], ps2['xorig'])
+    ls = lag(su1, su2)
+    check((ps1['xorig'], ps1['xinc']) == (ps2['xorig'], ps2['xinc']) and abs(ls - lg) <= 1.5 * ps1['xinc'],
+          'stopped screen: CH2 %.1f us after CH1 (record: %.1f us; a column %.0f us)' % (ls * 1e6, lg * 1e6, ps1['xinc'] * 1e6))
+    shot(lcd(t), '5-ch2-stopped')
+    t.w('CHAN2:DISP OFF')
+    r = t.qraw('WAV:DATA?')
+    e = t.err()
+    check(r == b'#10\n' and e.startswith('-221,'), 'CHAN2:DISP OFF: WAV:DATA? %r, %s' % (r[:8], e))
+    check(t.q('WAV:POIN?') == '0', 'CHAN2:DISP OFF, WAV:POIN SCR: WAV:POIN? 0')
+    # On again while stopped: a new stream, not the record's samples.
+    t.w('CHAN2:DISP ON')
+    t.until(3.0)
+    t.w('WAV:POIN MAX')
+    r = t.qraw('WAV:DATA?')
+    e = t.err()
+    n = t.q('WAV:POIN?')
+    t.w('WAV:POIN SCR')
+    _, codes = ch2_volts(pre(t), block(t.qraw('WAV:DATA?')))
+    e2 = t.err()
+    check(t.q('CHAN2:DISP?') == '1' and r == b'#10\n' and e.startswith('-221,') and n == '0' and set(codes) == {0} and e2.startswith('0,'),
+          'CHAN2:DISP OFF / ON after the record: no CH2 record (WAV:DATA? %r, %s, WAV:POIN? %s), a screen without CH2 samples (%d)'
+          % (r[:8], e, n, sum(1 for c in codes if c)))
+    t.w('CHAN2:DISP OFF')
+    t.w('CONF:RES')
+    t.until(1.0)
+    t.w('CHAN2:DISP ON')
+    e = t.err()
+    check(e.startswith('-221,') and t.q('CHAN2:DISP?') == '0', 'CHAN2:DISP ON in ohms: %s' % e)
+    # The Wave view (the DMM is CH1 there): MENU, the Multimeter tile, MF,
+    # "Wave" (as wavetest.py).
+    t.w('CONF:VOLT:AC')
+    t.w('DBG:KEY 0')
+    t.until(0.5)
+    t.w('DBG:TAP 141,105')
+    t.until(2.0)
+    t.w('DBG:KEY 3')
+    t.until(0.6)
+    t.w('DBG:TAP 298,259')
+    t.until(3.0)
+    view = t.q('DBG:VIEW?')
+    t.w('CHAN2:DISP ON')
+    e = t.err()
+    check(view.split(',')[2:3] == ['1'] and e.startswith('-221,') and t.q('CHAN2:DISP?') == '0',
+          'CHAN2:DISP ON in the Wave view (%s): %s' % (view, e))
+    t.w('DBG:KEY 0')
+    t.until(2.0)
 
 
 def offset_checks(t):
@@ -485,7 +718,7 @@ def offset_checks(t):
     t.w('RUN')
 
 
-try:
+def scope_part():
     t = connect()
     print('*IDN?', t.q('*IDN?'), flush=True)
     t.w('DBG:HWTRIG:ENABLE 0')
@@ -497,12 +730,31 @@ try:
     check(e.startswith('0,'), 'set-up accepted (%s)' % e)
     offset_checks(t)
     cursor_checks(t)
-finally:
+
+
+def ch2_part():
+    t = connect()
+    print('*IDN?', t.q('*IDN?'), flush=True)
+    t.w('DBG:HWTRIG:ENABLE 0')
+    t.w('*CLS')
+    ch2_checks(t)
+
+
+# CH1 and the DMM jacks: the same 50 Hz sine (both models: sin(2 pi f t) of
+# the virtual time). run.py's --dmm SPEC@T takes the last '@' as the time.
+for part, scope, dmm, body in (('scope', 'sine,1000,1', None, scope_part), ('ch2', 'sine,50,2', 'acv:1.0@50@0', ch2_part)):
+    if A.part not in ('all', part):
+        continue
+    print('== %s' % part, flush=True)
+    emu = start(scope, dmm)
     try:
-        os.killpg(emu.pid, 15)
-    except Exception:
-        pass
-    emu.wait()
+        body()
+    finally:
+        try:
+            os.killpg(emu.pid, 15)
+        except Exception:
+            pass
+        emu.wait()
 
 print('FAIL: %d checks' % len(FAIL) if FAIL else 'PASS')
 sys.exit(1 if FAIL else 0)

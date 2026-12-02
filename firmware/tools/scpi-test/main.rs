@@ -606,9 +606,9 @@ fn decode_cmds() {
     }
 }
 
-/// The scope's host commands (TIMebase:OFFSet, the cursors: CURSor:MODE /
-/// MANual:*): the Cmd of each form, the bad values (no Cmd, the error),
-/// CURSor:MANual:SOURce answered by the parser.
+/// TIMebase:OFFSet, the cursors (CURSor:MODE / MANual:*), WAVeform:SOURce
+/// and CHANnel2:DISPlay: the Cmd of each form, the bad values (no Cmd, the
+/// error), CURSor:MANual:SOURce answered by the parser.
 fn scope_host_cmds() {
     let mut s = Scpi::new();
     let is = |s: &mut Scpi, m: &str, f: &dyn Fn(&Out) -> bool| {
@@ -641,6 +641,12 @@ fn scope_host_cmds() {
     is(&mut s, "CURS:MAN:YDEL?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("YDELta")));
     is(&mut s, "CURS:MAN:SOUR CHAN1", &|o| matches!(o, Out::None));
     check(reply(&mut s, "CURS:MAN:SOUR?") == "CHAN1", "CURS:MAN:SOUR?: CHAN1");
+    is(&mut s, "WAV:SOUR CHAN2", &|o| matches!(o, Out::Instr(Cmd::WavSource(Some(true)))));
+    is(&mut s, "WAVeform:SOURce CHANnel1", &|o| matches!(o, Out::Instr(Cmd::WavSource(Some(false)))));
+    is(&mut s, "WAV:SOUR?", &|o| matches!(o, Out::Instr(Cmd::WavSource(None))));
+    is(&mut s, "CHAN2:DISP ON", &|o| matches!(o, Out::Instr(Cmd::Ch2Disp(Some(true)))));
+    is(&mut s, "CHANnel2:DISPlay 0", &|o| matches!(o, Out::Instr(Cmd::Ch2Disp(Some(false)))));
+    is(&mut s, "CHAN2:DISP?", &|o| matches!(o, Out::Instr(Cmd::Ch2Disp(None))));
     check(err(&mut s) == "0,\"No error\"", "no error after the good forms");
     let bad: &[(&str, &str)] = &[
         ("TIM:OFFS x", "-224"),
@@ -659,6 +665,14 @@ fn scope_host_cmds() {
         ("CURS:MAN:FOO?", "-113"),
         ("CURS:CAX 1", "-113"),
         ("CURS:MAN 1", "-113"),
+        ("WAV:SOUR CHAN3", "-224"),
+        ("WAV:SOUR CHAN", "-224"),
+        ("WAV:SOUR MATH", "-224"),
+        ("CHAN2:DISP MAYBE", "-224"),
+        ("CHAN2:DISP", "-109"),
+        ("CHAN2:SCAL 1", "-113"),
+        ("CHAN3:DISP ON", "-113"),
+        ("CHAN:DISP ON", "-113"),
     ];
     for &(m, code) in bad {
         let o = s.handle(m.as_bytes(), 1);

@@ -7,7 +7,10 @@
 //! order must give span's results too. Then holes: a stamp 2 periods or
 //! more on restarts the store (nothing from before it is found, the
 //! samples after it are where their stamps say); one stamp up to 0.9
-//! periods late (interrupt latency) does not.
+//! periods late (interrupt latency) does not. Store::window (WAV:DATA? of
+//! CH2's record): the samples of a window of DWT time against their
+//! stamps. The WAV:DATA? data (`wire`, `wire_byte`) through
+//! WAV:PREamble?'s scale (`Store::wire_scale`) against `Store::si`.
 //!   tools/ch2-test/run.sh
 #![allow(static_mut_refs)]
 
@@ -108,6 +111,8 @@ fn main() {
     }
     fails += holes(&mut r);
     fails += cross(&mut r);
+    fails += window(&mut r);
+    fails += wire(&mut r);
     let rate = edge as f64 / some.max(1) as f64;
     println!("ch2-test: {cols} columns, {some} with samples, {edge} at a rounding edge ({:.4} %), {fails} failed", rate * 100.0);
     if fails > 0 || rate > 0.01 || some < cols / 4 {
@@ -251,5 +256,104 @@ fn late(r: &mut Rng) -> u64 {
         }
     }
     println!("ch2-test: 300 late stamps, {fails} failed");
+    fails
+}
+
+/// Store::window (WAV:DATA? of CH2's record): random rates, stores short
+/// and wrapped, windows ending before the oldest usable anchor, inside the
+/// store and after the newest sample, from under a sample to far longer
+/// than the store. Against the samples whose stamps lie in the window
+/// (from the oldest usable anchor on: the first index and the end to
+/// within a sample, the first one's time before the window's end to
+/// within 2 us); a window of a sample or two may be found or not at an
+/// edge. The failures.
+fn window(r: &mut Rng) -> u64 {
+    let (mut fails, mut found) = (0, 0);
+    for case in 0..2000 {
+        let fs = [1200u32, 2400, 4800, 9600, 38_400][r.below(5) as usize];
+        let c0 = r.next();
+        scope_ch2::set_lag_us(0);
+        let st = scope_ch2::store();
+        let sc = WaveScale { a: 0.0, b: 1.0, vdiv: 1.0, amps: false, ac: false };
+        st.reset(c0, fs, sc);
+        let per_us = 1e6 / fs as f64;
+        let n = 1 + r.below(12_000) as u64;
+        let stamp = |k: u64| (k as f64 * per_us) as u32;
+        for k in 0..n {
+            st.push(stamp(k), 0);
+        }
+        let t_of = |k: u64| c0.wrapping_add(stamp(k).wrapping_mul(200));
+        // The oldest anchor whose sample the ring still holds.
+        let oi = if n > 4096 { (n - 4096).div_ceil(128) * 128 } else { 0 };
+        let span_us = (n - oi) as f64 * per_us;
+        let end_us = oi as f64 * per_us - 0.2 * span_us + r.below(1000) as f64 / 1000.0 * span_us * 1.5;
+        let len_us = per_us * [0.5, 3.0, 50.0, 1000.0, 1e6][r.below(5) as usize] * (0.5 + r.below(1000) as f64 / 1000.0);
+        let t1 = c0.wrapping_add((end_us * 200.0) as i64 as u32);
+        let len = (len_us * 200.0) as f32;
+        let ks: Vec<u64> = (oi..n)
+            .filter(|&k| {
+                let d = t1.wrapping_sub(t_of(k)) as i32 as f64;
+                d > 0.0 && d <= len as f64
+            })
+            .collect();
+        let got = st.window(t1, len);
+        let ok = match (ks.first(), got) {
+            (None, None) => true,
+            (Some(&a), Some((ia, cnt, before))) => {
+                found += 1;
+                let b = ks[ks.len() - 1] + 1;
+                let ib = ia + cnt as u64;
+                let tb = t1.wrapping_sub(t_of(ia)) as i32 as f64;
+                (ia as i64 - a as i64).abs() <= 1 && (ib as i64 - b as i64).abs() <= 1 && (tb - before as f64).abs() <= 400.0 + 1e-6 * tb.abs()
+            }
+            (Some(_), None) => ks.len() <= 2,
+            (None, Some((_, cnt, _))) => cnt <= 2,
+        };
+        if !ok {
+            fails += 1;
+            if fails <= 10 {
+                println!("FAIL window case {case}: fs {fs} n {n} oi {oi} end {end_us:.0} us len {len_us:.0} us: want {:?}..{:?} ({}), got {got:?}", ks.first(), ks.last(), ks.len());
+            }
+        }
+    }
+    println!("ch2-test: 2000 record windows ({found} with samples), {fails} failed");
+    fails
+}
+
+/// WAV:DATA? of CH2 through its preamble (`wire_scale`): random scales and
+/// codes, (wire(c) - 32768) * yinc + yorig = si(c) (f32 rounding); a BYTE
+/// is the middle of the 256 words it stands for: within half a byte step
+/// of si(c), and on average over the codes no step off. The failures.
+fn wire(r: &mut Rng) -> u64 {
+    let (mut fails, mut sum, mut n) = (0, 0.0f64, 0u32);
+    let st = scope_ch2::store();
+    for case in 0..20_000 {
+        let b = (r.below(2000) as f32 + 1.0) * 1e-7 * if r.below(2) == 0 { 1.0 } else { -1.0 };
+        let a = (r.below(2001) as f32 - 1000.0) * 1e-3;
+        st.set_scale(WaveScale { a, b, vdiv: 1.0, amps: false, ac: false });
+        let ((kw, yw, rw), (kb, yb, rb)) = (st.wire_scale(true), st.wire_scale(false));
+        // Codes whose high byte is not clamped to 1 (wire_byte).
+        let c = r.below(65_280) as i32 - 32_512;
+        let si = st.si(c as i16);
+        let w = scope_ch2::wire(c);
+        let vw = (w as f32 - rw as f32) * kw + yw;
+        let vb = (scope_ch2::wire_byte(w) as f32 - rb as f32) * kb + yb;
+        let tol = 1e-6 * (a.abs() + 1100.0 * b.abs());
+        let ok = (vw - si).abs() <= tol && (vb - si).abs() <= 128.0 * kw.abs() + tol;
+        sum += ((vb - si) / kw) as f64;
+        n += 1;
+        if !ok {
+            fails += 1;
+            if fails <= 10 {
+                println!("FAIL wire case {case}: a {a} b {b} code {c}: si {si}, word {vw}, byte {vb}");
+            }
+        }
+    }
+    let mean = sum / n as f64;
+    if mean.abs() > 2.0 {
+        fails += 1;
+        println!("FAIL wire: a byte is {mean:.2} words off on average");
+    }
+    println!("ch2-test: {n} wire codes (byte mean {mean:.2} words off), {fails} failed");
     fails
 }

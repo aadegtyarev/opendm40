@@ -41,6 +41,20 @@ pub fn set_lag_us(us: i32) {
     LAG_US.store(us.clamp(-100_000, 100_000), core::sync::atomic::Ordering::Relaxed);
 }
 
+/// A stored code (raw >> 3) as the unsigned 16-bit data of WAV:DATA?
+/// with source CHANnel2 (scope_wav.rs): code + 32768, never 0 (the
+/// screen's "no sample"). Scaled by `Store::wire_scale`.
+#[inline(always)]
+pub fn wire(c: i32) -> u16 {
+    (c + 32768).clamp(1, 65535) as u16
+}
+
+/// A `wire` value as a BYTE: its high byte, never 0 but for 0.
+#[inline(always)]
+pub fn wire_byte(w: u16) -> u8 {
+    if w == 0 { 0 } else { ((w >> 8) as u8).max(1) }
+}
+
 pub struct Store {
     codes: [i16; CAP],
     /// Samples pushed since the reset (the next sample's index).
@@ -146,9 +160,18 @@ impl Store {
     }
 
     /// SI of a stored code.
-    fn si(&self, c: i16) -> f32 {
+    pub fn si(&self, c: i16) -> f32 {
         let raw = (c as i32) * 8 + 4;
         self.sc.a + self.sc.b * (raw as f32 + 512.0 * 512.0 - 256.0) / 512.0
+    }
+
+    /// WAV:PREamble?'s y scale of the `wire` data (`word`) or of their
+    /// high bytes (`wire_byte`; the middle of the 256 words a byte stands
+    /// for): yinc, yorig, yref, with SI = (data - yref) * yinc + yorig
+    /// (`si` of code data - 32768: a + b * (8 c + 261 892) / 512).
+    pub fn wire_scale(&self, word: bool) -> (f32, f32, u32) {
+        let (k, y) = (self.sc.b / 64.0, self.sc.a + self.sc.b * (261_892.0 / 512.0));
+        if word { (k, y, 32768) } else { (256.0 * k, y + 127.5 * k, 128) }
     }
 
     /// Sample index (fractional) at DWT time `t`; None before the oldest
@@ -246,13 +269,71 @@ impl Store {
     }
 
     fn min_max(&self, ia: u64, ib: u64) -> (f32, f32) {
+        let (lo, hi) = self.code_range(ia, ib);
+        (self.si(lo), self.si(hi))
+    }
+
+    /// The lowest and the highest stored code of samples [ia, ib).
+    fn code_range(&self, ia: u64, ib: u64) -> (i16, i16) {
         let (mut lo, mut hi) = (i16::MAX, i16::MIN);
         for n in ia..ib {
             let c = self.codes[(n % CAP as u64) as usize];
             lo = lo.min(c);
             hi = hi.max(c);
         }
-        (self.si(lo), self.si(hi))
+        (lo, hi)
+    }
+
+    /// `span_run` in stored codes (raw >> 3; SI = `scale`'s a + b * (8 c +
+    /// 261 892) / 512): WAV:DATA? of the screen with source CHANnel2.
+    pub fn codes_run(&self, r: &mut Run, t0: u32, len: f32) -> Option<(i16, i16)> {
+        self.range_run(r, t0, len).map(|(ia, ib)| self.code_range(ia, ib))
+    }
+
+    /// The stored code of sample `n` (an index the store holds: `window`).
+    #[inline(always)] // per byte of a streamed WAV:DATA? (scope_wav `fill`)
+    pub fn code(&self, n: u64) -> i16 {
+        self.codes[(n % CAP as u64) as usize]
+    }
+
+    /// The stream's sample period, DWT cycles.
+    pub fn period(&self) -> f32 {
+        self.period
+    }
+
+    /// The stored samples taken in the DWT window of `len` cycles that ends
+    /// at `t1` (a stopped record's span; WAV:DATA? of its CH2): the first
+    /// one's index, the count, and how long before `t1` it was taken
+    /// (cycles); None when the store has none of them. Worked out from the
+    /// end, which lies near the newest samples (the store froze with the
+    /// record): the i32 time differences hold for a window of any length,
+    /// and one that began before the oldest usable anchor starts there.
+    pub fn window(&self, t1: u32, len: f32) -> Option<(u64, usize, f32)> {
+        if self.nanc == 0 {
+            return None;
+        }
+        let mut r = self.run();
+        let (_, ot) = self.anc_k(r.kmax);
+        let back = t1.wrapping_sub(ot) as i32;
+        if back <= 0 {
+            return None;
+        }
+        // In whole counts (an f32 `back` may round to before the oldest
+        // anchor; the cast saturates a long `len`).
+        let from = (len as u32).min(back as u32);
+        let (bi, bf) = self.pos_run(&mut r, t1.wrapping_sub(from))?;
+        let (ei, ef) = self.pos_run(&mut r, t1)?;
+        // The first sample at or after a fractional index.
+        let up = |f: f32| {
+            let c = f as u32;
+            if (c as f32) < f { c + 1 } else { c }
+        };
+        let ia = bi + up(bf) as u64;
+        let ib = (ei + up(ef) as u64).min(self.tot);
+        if ib <= ia {
+            return None;
+        }
+        Some((ia, (ib - ia) as usize, from as f32 - (up(bf) as f32 - bf) * self.period))
     }
 
     /// The anchor with age `k` (0 = the newest).

@@ -11,6 +11,8 @@ section named after the tag as the release notes; how to cut a release:
 
 - **SCPI, scope cursors:** `CURSor:MODE`, `CURSor:MANual:TYPE` / `SOURce` / `CAX` / `CBX` / `CAY` / `CBY` / `XDELta?` / `IXDELta?` / `YDELta?` set and read the CUR tab's cursors ([SCPI reference](docs/manual/scpi-reference.md#scope-cursors)).
 
+- **SCPI, scope CH2:** `CHANnel2:DISPlay` turns the multimeter channel (CH2) on and off; `WAVeform:SOURce CHANnel2` reads it: the screen (a column without a CH2 sample is 0) and, stopped, the CH2 samples of the record's span at CH2's own rate, with a preamble that scales them ([SCPI reference](docs/manual/scpi-reference.md#scope)).
+
 - **Scope: wide graph.** A swipe right on the right panel hides it; the graph and the measurement row take the whole width, with a 5th measurement (MF > Measure takes five). A swipe left from the right edge brings the panel back ([manual](docs/manual/README.md#the-scope-page)).
 
 - Continuity and diode: the green band says **BEEP**, not **SHORT**: in continuity it comes on below about 67 Ω, which is not always a short. Ω has no beep and no band.
