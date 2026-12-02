@@ -612,6 +612,29 @@ and `MEASure:POWer?` then give the real power P in W.
   screen's time axis goes on across the STOP. Pans do not move the time
   zero (the preamble, Save CSV): the same offset shows the same window.
 
+### Scope cursors
+
+The cursors of the scope page's CUR tab on CH1 (the screen shows the same
+lines and readout): two time cursors A and B or two amplitude cursors.
+
+| Command | Parameters | Reply | Link |
+|---|---|---|---|
+| `CURSor:MODE[?]` | `OFF` or `MANual` (as the CUR tab: off, or on with the time cursors when they were off) | `OFF` or `MAN` | both |
+| `CURSor:MANual:TYPE[?]` | `TIME` (`X`) or `AMPLitude` (`Y`): the cursors on, of that kind | `TIME` or `AMPL` (`TIME` while off) | both |
+| `CURSor:MANual:SOURce[?]` | `CHANnel1` only | `CHAN1` | both |
+| `CURSor:MANual:CAX[?]` | s from the trigger point (`TIMebase:OFFSet`'s time axis), to the nearest of the graph's 389 columns: turns the time cursors on; off the graph: `Data out of range` | `+1.000000E-03` | both |
+| `CURSor:MANual:CBX[?]` | as `CAX`, cursor B | `+1.000000E-03` | both |
+| `CURSor:MANual:CAY[?]` | V at the probe tip, to the nearest screen row: turns the amplitude cursors on; off the graph: `Data out of range` | `+5.000000E-01` | both |
+| `CURSor:MANual:CBY[?]` | as `CAY`, cursor B | `+5.000000E-01` | both |
+| `CURSor:MANual:XDELta?` | | B - A, s | both |
+| `CURSor:MANual:IXDELta?` | | 1 / abs(B - A), Hz (`+9.91000000E+37` when they meet) | both |
+| `CURSor:MANual:YDELta?` | | B - A, V | both |
+
+- A cursor keeps its place on the graph, not its time or voltage: after a
+  timebase, offset or V/div change the queries read the values under it.
+  The queries read the cursors also while they are off (the last places).
+- Setting a cursor changes nothing else: the scope keeps running.
+
 ## Protocol decoder
 
 UART (Modbus RTU frames recognised in it) and DALI on the scope page ([the decoder](README.md#protocol-decoder)).

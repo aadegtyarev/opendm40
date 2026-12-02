@@ -9,6 +9,8 @@ section named after the tag as the release notes; how to cut a release:
 
 - **SCPI, scope:** `TIMebase:OFFSet` sets and reads the trigger position (stopped: pans the stored record) ([SCPI reference](docs/manual/scpi-reference.md#scope)). `WAVeform:PREamble?` of the screen gives the right xorig for a panned stopped record. An untriggered or roll record's time zero (the CSV's `time_s`, the record's preamble) is where the T marker was on the screen it stopped on and stays there when the record is panned (was the screen centre, moved by a pan, and a roll record's newest sample).
 
+- **SCPI, scope cursors:** `CURSor:MODE`, `CURSor:MANual:TYPE` / `SOURce` / `CAX` / `CBX` / `CAY` / `CBY` / `XDELta?` / `IXDELta?` / `YDELta?` set and read the CUR tab's cursors ([SCPI reference](docs/manual/scpi-reference.md#scope-cursors)).
+
 - **Scope: wide graph.** A swipe right on the right panel hides it; the graph and the measurement row take the whole width, with a 5th measurement (MF > Measure takes five). A swipe left from the right edge brings the panel back ([manual](docs/manual/README.md#the-scope-page)).
 
 - Continuity and diode: the green band says **BEEP**, not **SHORT**: in continuity it comes on below about 67 Ω, which is not always a short. Ω has no beep and no band.

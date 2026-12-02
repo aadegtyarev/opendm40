@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """opendm40 scope host commands in the emulator: TIMebase:OFFSet (running:
 the trigger position; stopped: a pan of the stored record) against the
-scope input model's sine, read back through WAV:PREamble? / WAV:DATA?.
+scope input model's sine, read back through WAV:PREamble? / WAV:DATA?; the
+CUR tab's cursors (CURSor:*) against the screen (DBG:LCD?).
 
   cd firmware && ./build.sh --dev
   emu/scopehosttest.py --app firmware/dm40_opendm40_v<version>-dev.bin \\
@@ -30,7 +31,23 @@ Checks (USBTMC over USB/IP; the input a 1 kHz sine, 1 Vpp, the trigger on
     not moved;
   * roll (200 ms/div): TIM:OFFS is "Settings conflict" running; STOP keeps
     the screen's axis (xorig -1 s, TIM:OFFS? 0), TIM:OFFS 0 changes
-    nothing, TIM:OFFS -0.5 s pans, the record's preamble stays.
+    nothing, TIM:OFFS -0.5 s pans, the record's preamble stays;
+  * cursors (running, 1 ms/div: 39 graph columns a division, 0.2 V/div:
+    141 / 4 rows a division): CURSor:MODE? OFF and TYPE? TIME at the
+    start; CAX 1 ms turns the time cursors on (MODE? MAN, TYPE? TIME) on
+    graph column 234 (CAX? 1 ms); CBX -2 ms; XDELta? -3 ms, IXDELta? 333 Hz;
+    snapping to columns (1.01 ms -> column 234, 1.02 ms -> 235), the graph's
+    edges (columns 1 / 389 in, 0 / 390 "Data out of range", nothing
+    changed); the screen shows the two lines at x 118 / 235 (pixels that
+    turn C_FRAME grey against a capture with the cursors off) and nothing
+    else; a cursor keeps its column over TIM:OFFS / TIM:SCAL (the values
+    follow the axis); CAY 0.5 V / CBY -0.3 V: the amplitude cursors alone
+    (TYPE? AMPL) on the nearest rows, YDELta? -0.8 V, the lines at those
+    rows on the screen, 0.8 V "Data out of range"; TYPE TIME / MODE OFF /
+    MODE MAN as the CUR tab (MODE MAN keeps the amplitude cursors);
+    CAX = CBX: IXDELta? 9.91E37; stopped, after a pan, CAX? = TIM:OFFS? +
+    (234 - 195) columns and a set snaps on the shown window's axis.
+  With --shots DIR: PNG screenshots of the cursor steps.
 The comparator trigger is switched off (DBG:HWTRIG:ENABLE 0, as wavtest.py).
 Exit status 0 = all passed.
 """
@@ -49,6 +66,7 @@ ap.add_argument('--port', type=int, default=24150, help='USB/IP port (default 24
 ap.add_argument('--mips', default='200')
 for o in ('--base', '--otp', '--uid', '--disk'):
     ap.add_argument(o, help='passed to run.py')
+ap.add_argument('--shots', help='directory for PNG screenshots of the cursor steps')
 A = ap.parse_args()
 os.environ['USBIP_PORT'] = str(A.port)
 sys.path.insert(0, HERE)
@@ -193,6 +211,158 @@ def rec_pre(t):
     return r
 
 
+C_FRAME = (0xA8, 0xA8, 0xA8)  # scope_ui C_FRAME 0xad55 as DBG:LCD? decodes it
+
+
+def lcd(t, y0=0, h=320, x0=0, w=480):
+    """Panel rows as RGB rows (lcd.rs read_span's decode, as
+    chartreltest.py): px[y - y0][x - x0]."""
+    px = []
+    for y in range(y0, y0 + h, 4):
+        rows = min(4, y0 + h - y)
+        n = (w * rows * 3 + 1) // 2 + 1
+        d = block(t.qraw('DBG:LCD? %d,%d,%d,%d,%d' % (x0, y, w, rows, n)))
+        bs = bytearray()
+        for i in range(2, len(d) - 1, 2):
+            v = d[i] | d[i + 1] << 8
+            bs += bytes([v >> 8, v & 0xFF])
+        for r in range(rows):
+            px.append([(bs[3 * (r * w + i)] & 0xF8, bs[3 * (r * w + i) + 1] & 0xFC, bs[3 * (r * w + i) + 2] & 0xF8)
+                       for i in range(w)])
+    return px
+
+
+def shot(px, name):
+    if not A.shots:
+        return
+    from PIL import Image
+    os.makedirs(A.shots, exist_ok=True)
+    im = Image.new('RGB', (len(px[0]), len(px)))
+    im.putdata([c for row in px for c in row])
+    path = os.path.join(A.shots, name + '.png')
+    im.save(path)
+    print('    screenshot %s' % path, flush=True)
+
+
+def new_grey(on, off):
+    """Inside the graph (x 1..389, y 21..299): per column and per row, the
+    pixels C_FRAME grey in `on` that were not in `off`."""
+    cols, rows = {}, {}
+    for y in range(21, 300):
+        for x in range(1, 390):
+            if on[y][x] == C_FRAME and off[y][x] != C_FRAME:
+                cols[x] = cols.get(x, 0) + 1
+                rows[y] = rows.get(y, 0) + 1
+    return cols, rows
+
+
+def lines(counts, least):
+    return sorted(k for k, n in counts.items() if n >= least)
+
+
+def cursor_checks(t):
+    px = 1e-3 / 39  # s per graph column at 1 ms/div
+    row = 4 * 0.2 / 141  # V per row at 0.2 V/div
+
+    def near(q, want, tol=1e-9):
+        return abs(q - want) <= tol
+
+    def errs():
+        e = t.err()
+        return e
+    # The scope page on the screen (the scope commands run the scope behind
+    # the meter's page): MENU, the Oscilloscope tile (as wavtest.py).
+    t.w('DBG:KEY 0')
+    t.until(0.5)
+    t.w('DBG:TAP 341,107')
+    t.until(1.5)
+    view = t.q('DBG:VIEW?')
+    check(view.startswith('Oscilloscope'), 'the scope page shown (%s)' % view)
+    check(t.q('CURS:MODE?') == 'OFF' and t.q('CURS:MAN:TYPE?') == 'TIME' and t.q('CURS:MAN:SOUR?') == 'CHAN1',
+          'cursors: MODE? OFF, TYPE? TIME, SOUR? CHAN1 at the start')
+    t.until(0.5)
+    off = lcd(t)
+    t.w('CURS:MAN:CAX 1E-3')
+    t.w('CURS:MAN:CBX -2E-3')
+    q = (t.q('CURS:MODE?'), t.q('CURS:MAN:TYPE?'), t.f('CURS:MAN:CAX?'), t.f('CURS:MAN:CBX?'))
+    check(q[:2] == ('MAN', 'TIME') and near(q[2], 1e-3, 1e-7) and near(q[3], -2e-3, 1e-7), 'CAX 1 ms, CBX -2 ms: %s' % (q,))
+    dx, ix = t.f('CURS:MAN:XDEL?'), t.f('CURS:MAN:IXDEL?')
+    check(near(dx, -3e-3, 1e-7) and near(ix, 1 / 3e-3, 0.01), 'XDELta? %r, IXDELta? %r' % (dx, ix))
+    t.until(0.5)
+    on = lcd(t)
+    shot(on, '1-time-cursors')
+    cols, _ = new_grey(on, off)
+    ln = lines(cols, 80)
+    check(ln == [118, 235], 'the screen: time cursor lines at x %s (want 118, 235; new grey pixels %s)' % (ln, [cols.get(x) for x in ln]))
+    for s, want in (('1.01E-3', 1e-3), ('1.02E-3', 1e-3 + px), ('4.97E-3', -5e-3 + 389 * px), ('-4.98E-3', -5e-3 + px)):
+        t.w('CURS:MAN:CAX ' + s)
+        q = t.f('CURS:MAN:CAX?')
+        check(near(q, want, 1e-8), 'CAX %s -> %r (want %r)' % (s, q, want))
+    e = errs()
+    check(e.startswith('0,'), 'cursors: no error (%s)' % e)
+    for s in ('5E-3', '-5E-3', '1'):
+        t.w('CURS:MAN:CAX ' + s)
+        e = errs()
+        q = t.f('CURS:MAN:CAX?')
+        check(e.startswith('-222,') and near(q, -5e-3 + px, 1e-8), 'CAX %s off the graph: %s, CAX? still %r' % (s, e, q))
+    t.w('CURS:MAN:CAX 1E-3')
+    t.w('TIM:OFFS 1E-3')
+    q = t.f('CURS:MAN:CAX?')
+    check(near(q, 2e-3, 1e-7), 'TIM:OFFS 1 ms: the cursor keeps its column, CAX? %r' % q)
+    t.w('TIM:SCAL 2E-3')
+    q = t.f('CURS:MAN:CAX?')
+    check(near(q, -8e-3 + 234 * 2e-3 / 39, 1e-7), 'TIM:SCAL 2 ms: CAX? %r (column 234 on the new axis)' % q)
+    t.w('TIM:SCAL 1E-3')
+    t.w('TIM:OFFS 0')
+    t.w('CURS:MAN:CAY 0.5')
+    t.w('CURS:MAN:CBY -0.3')
+    q = (t.q('CURS:MODE?'), t.q('CURS:MAN:TYPE?'), t.f('CURS:MAN:CAY?'), t.f('CURS:MAN:CBY?'), t.f('CURS:MAN:YDEL?'))
+    check(q[:2] == ('MAN', 'AMPL') and near(q[2], 0.5, row / 2) and near(q[3], -0.3, row / 2) and near(q[4], -0.8, row),
+          'CAY 0.5, CBY -0.3: %s' % (q,))
+    t.until(0.5)
+    on = lcd(t)
+    shot(on, '2-amplitude-cursors')
+    cols, rows = new_grey(on, off)
+    ya, yb = 21 + round(140 - 0.5 / row), 21 + round(140 + 0.3 / row)
+    ln, lc = lines(rows, 80), lines(cols, 80)
+    check(ln == [ya, yb] and not lc, 'the screen: amplitude cursor lines at y %s (want %d, %d), no time cursor line (%s)' % (ln, ya, yb, lc))
+    t.w('CURS:MAN:CAY 0.8')
+    e = errs()
+    check(e.startswith('-222,'), 'CAY 0.8 V off the graph: %s' % e)
+    t.w('CURS:MAN:TYPE TIME')
+    check(t.q('CURS:MAN:TYPE?') == 'TIME' and t.q('CURS:MODE?') == 'MAN', 'TYPE TIME: the time cursors')
+    t.w('CURS:MODE OFF')
+    check(t.q('CURS:MODE?') == 'OFF', 'MODE OFF')
+    t.until(0.5)
+    on = lcd(t)
+    cols, rows = new_grey(on, off)
+    check(not lines(cols, 80) and not lines(rows, 80), 'MODE OFF: no cursor line on the screen')
+    t.w('CURS:MODE MAN')
+    check(t.q('CURS:MODE?') == 'MAN' and t.q('CURS:MAN:TYPE?') == 'TIME', 'MODE MAN from off: the time cursors')
+    t.w('CURS:MAN:CAY 0.5')
+    t.w('CURS:MODE MAN')
+    check(t.q('CURS:MODE?') == 'MAN' and t.q('CURS:MAN:TYPE?') == 'AMPL', 'MODE MAN with the amplitude cursors on: TYPE? still AMPL')
+    t.w('CURS:MAN:CAX 1E-3')
+    t.w('CURS:MAN:CBX 1E-3')
+    dx, ix = t.f('CURS:MAN:XDEL?'), t.q('CURS:MAN:IXDEL?')
+    check(dx == 0 and float(ix) == 9.91e37, 'CAX = CBX: XDELta? %r, IXDELta? %s' % (dx, ix))
+    t.w('DIG')
+    check(t.wait_stop(), 'DIGitize ends in STOP')
+    t.w('TIM:OFFS 2.25E-3')
+    o, q = t.f('TIM:OFFS?'), t.f('CURS:MAN:CAX?')
+    check(near(q - o, 39 * px, 1e-7), 'stopped, panned: CAX? %r = TIM:OFFS? %r + 39 columns' % (q, o))
+    t.w('CURS:MAN:CAX 3E-3')
+    q = t.f('CURS:MAN:CAX?')
+    check(near(q, -2.75e-3 + 224 * px, 1e-7), 'stopped: CAX 3 ms on the shown axis -> %r (column 224)' % q)
+    t.until(0.5)
+    shot(lcd(t), '3-stopped-panned')
+    e = errs()
+    check(e.startswith('0,'), 'cursors: no error left (%s)' % e)
+    t.w('CURS:MODE OFF')
+    t.w('TIM:OFFS 0')
+    t.w('RUN')
+
+
 def offset_checks(t):
     col = 1e-3 * 10 / 400
     check(abs(t.f('TIM:OFFS?')) < 1e-9, 'running: TIM:OFFS? 0 at the start')
@@ -326,6 +496,7 @@ try:
     e = t.err()
     check(e.startswith('0,'), 'set-up accepted (%s)' % e)
     offset_checks(t)
+    cursor_checks(t)
 finally:
     try:
         os.killpg(emu.pid, 15)

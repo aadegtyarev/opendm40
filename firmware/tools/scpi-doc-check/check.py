@@ -42,6 +42,8 @@ in all files):
      header part.
   3. In any file: `strip_prefix(b"ROOT:SUB:LEAF ")`, a header matched on the
      raw message before the parser (DBG:UPLOAD:DATA).
+  4. In a parser file: the strings of a `const <NAME>_LEAF: [&str; N]` table,
+     header leaves matched with kw() over the table (CURS_LEAF).
   Trailing digits of a mixed-case mnemonic are dropped (kw(p0 ..., "CHANnel")
   after strip_suffix(b"1") documents as CHANnel1).
   DOC_ONLY below lists the few documented mnemonics the parser accepts by
@@ -280,6 +282,10 @@ def source_mnemonics(src_dir):
         if not re.search(r'\bfn kw\(', s):
             continue
         parser_files += 1
+        # 4. leaf tables: const <NAME>_LEAF: [&str; N] = ["MNEM", ...]
+        for m in re.finditer(r'\bconst\s+[A-Z0-9_]*_LEAF\s*:\s*\[&(?:\'static\s+)?str\s*;\s*\d+\]\s*=\s*\[([^\]]*)\]', s):
+            for t in re.finditer(r'"(' + MNEM + r')"', m.group(1)):
+                add(t.group(1), '%s:%d' % (rel, line_of(s, m.start(1) + t.start())))
         # 1. kw(<expr>, "MNEM")
         for m in re.finditer(r'\bkw\(', s):
             end = balanced_end(s, m.end() - 1)

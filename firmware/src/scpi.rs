@@ -861,6 +861,55 @@ fn wav_cmd(sub: &[u8], a: &[u8], query: bool) -> Result<Option<Cmd>, &'static st
     }
 }
 
+/// CURSor:MANual leaves with a position or a delta, in the order of their
+/// Cmd::Curs items: CAX / CBX (0 / 1, s), CAY / CBY (2 / 3, V), XDELta? /
+/// IXDELta? / YDELta? (4 / 5 / 6).
+pub const CURS_LEAF: [&str; 7] = ["CAX", "CBX", "CAY", "CBY", "XDELta", "IXDELta", "YDELta"];
+/// The Cmd::Curs items of CURSor:MODE (0 OFF, 1 MANual) and
+/// CURSor:MANual:TYPE (0 TIME, 1 AMPLitude).
+pub const CURS_MODE: u8 = 7;
+pub const CURS_TYPE: u8 = 8;
+
+/// CURSor:MODE, CURSor:MANual:<leaf> -> Cmd::Curs (App::scpi_curs; the
+/// Rigol DHO spelling, TYPE also X / Y as the DS1000Z): Ok(None) =
+/// CURSor:MANual:SOURce (CHANnel1 only; the query's reply is put by the
+/// caller).
+#[inline(never)] // region B: SCPI, also while CH2 streams (no .cold)
+fn curs_cmd(parts: &[&[u8]], a: &[u8], query: bool) -> Result<Option<Cmd>, &'static str> {
+    const BAD: &str = "Illegal parameter value";
+    const UNDEF: &str = "Undefined header";
+    let sub = parts.get(1).copied().unwrap_or(&[]);
+    let leaf = parts.get(2).copied().unwrap_or(&[]);
+    let k = if parts.len() == 2 && kw(sub, "MODE") {
+        CURS_MODE
+    } else if parts.len() != 3 || !kw(sub, "MANual") {
+        return Err(UNDEF);
+    } else if kw(leaf, "TYPE") {
+        CURS_TYPE
+    } else if kw(leaf, "SOURce") {
+        return if query || kw(a.strip_suffix(b"1").unwrap_or(&[]), "CHANnel") { Ok(None) } else { Err(BAD) };
+    } else if let Some(i) = CURS_LEAF.iter().position(|m| kw(leaf, m)) {
+        i as u8
+    } else {
+        return Err(UNDEF);
+    };
+    if query {
+        return Ok(Some(Cmd::Curs(k, None)));
+    }
+    let v = match k {
+        // A number in s / V (any value: the App checks it against the
+        // screen).
+        0..=3 => parse_num_u(a, if k < 2 { b"S" } else { b"V" }),
+        4..=6 => return Err(UNDEF),
+        // MODE OFF|MANual, TYPE TIME|AMPLitude: 0 / 1.
+        _ => {
+            let (zero, one) = if k == CURS_MODE { (kw(a, "OFF"), kw(a, "MANual")) } else { (kw(a, "TIME") || a == b"X", kw(a, "AMPLitude") || a == b"Y") };
+            (zero || one).then_some(one as u8 as f32)
+        }
+    };
+    v.map(|v| Some(Cmd::Curs(k, Some(v)))).ok_or(BAD)
+}
+
 /// DBG:AD2:N7? item,state,n -> Dbg::Ad2(6, state, n, item) (main.rs).
 #[cfg(feature = "ad2-exp")]
 #[inline(never)] // .cold (link-native.x)
@@ -948,6 +997,11 @@ fn nums<const N: usize>(a: &[u8]) -> [u32; N] {
 ///   MAX: the whole acquisition record; n: the record decimated to at most n
 ///   points)   WAVeform:FORMat BYTE|WORD (code >> 2 | the 10-bit ADC code as
 ///   16-bit little endian)   WAVeform:SOURce CHANnel1
+///   CURSor:MODE OFF|MANual   CURSor:MANual:TYPE TIME|AMPLitude (X|Y)
+///   CURSor:MANual:SOURce CHANnel1   CURSor:MANual:CAX|CBX <s> (from the
+///   trigger point, to a graph column: 1..389, 1/39 div; off the graph
+///   -222)   CAY|CBY <V> (to a row)   XDELta? IXDELta? YDELta?
+///   (App::scpi_curs: the cursor tab's X / Y cursors, the UI's own state)
 ///   WAVeform:DATA? (SCReen + BYTE: #3400 + 400 bytes, as before; else a
 ///   block from src/scope_wav.rs)   WAVeform:PREamble? (Keysight / Rigol
 ///   layout: format,type,points,count,xinc,xorig,xref,yinc,yorig,yref)
@@ -1002,6 +1056,10 @@ pub enum Cmd {
     WavPoints(Option<u32>),
     /// WAV:FORMat: Some(true) WORD, Some(false) BYTE; None = ?
     WavFormat(Option<bool>),
+    /// CURSor (App::scpi_curs), item and value (None = ?): the MANual
+    /// leaves of `CURS_LEAF` (s / V), MODE (`CURS_MODE`: 0 OFF, 1 MANual),
+    /// MANual:TYPE (`CURS_TYPE`: 0 TIME, 1 AMPLitude).
+    Curs(u8, Option<f32>),
     TrigStatus,
     Digitize,
     ChOffs(Option<f32>),
@@ -3063,6 +3121,15 @@ impl Scpi {
                     };
                 }
                 _ if kw(p0, "WAVeform") => match wav_cmd(parts.get(1).copied().unwrap_or(&[]), trim(arg), query) {
+                    Ok(Some(c)) => out = Out::Instr(c),
+                    Ok(None) => {
+                        if query {
+                            self.put(b"CHAN1");
+                        }
+                    }
+                    Err(e) => self.err_arg(no_arg, e),
+                },
+                _ if kw(p0, "CURSor") => match curs_cmd(parts, trim(arg), query) {
                     Ok(Some(c)) => out = Out::Instr(c),
                     Ok(None) => {
                         if query {

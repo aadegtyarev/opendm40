@@ -606,8 +606,9 @@ fn decode_cmds() {
     }
 }
 
-/// The scope's host commands (TIMebase:OFFSet): the Cmd of each form, the
-/// bad values (no Cmd, the error).
+/// The scope's host commands (TIMebase:OFFSet, the cursors: CURSor:MODE /
+/// MANual:*): the Cmd of each form, the bad values (no Cmd, the error),
+/// CURSor:MANual:SOURce answered by the parser.
 fn scope_host_cmds() {
     let mut s = Scpi::new();
     let is = |s: &mut Scpi, m: &str, f: &dyn Fn(&Out) -> bool| {
@@ -619,6 +620,27 @@ fn scope_host_cmds() {
     is(&mut s, "TIM:OFFS 0", &|o| matches!(o, Out::Instr(Cmd::TimOffs(Some(v))) if *v == 0.0));
     is(&mut s, "TIM:MAIN:OFFS?", &|o| matches!(o, Out::Instr(Cmd::TimOffs(None))));
     is(&mut s, "TIM:SCAL?", &|o| matches!(o, Out::Instr(Cmd::TimScale(None))));
+    // A position or delta leaf's Cmd::Curs item (its place in CURS_LEAF).
+    let leaf = |m: &str| scpi::CURS_LEAF.iter().position(|x| *x == m).unwrap() as u8;
+    is(&mut s, "CURS:MODE MAN", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_MODE, Some(v))) if *v == 1.0));
+    is(&mut s, "CURSor:MODE off", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_MODE, Some(v))) if *v == 0.0));
+    is(&mut s, "CURS:MODE?", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_MODE, None))));
+    is(&mut s, "CURS:MAN:TYPE TIME", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_TYPE, Some(v))) if *v == 0.0));
+    is(&mut s, "CURSor:MANual:TYPE AMPLitude", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_TYPE, Some(v))) if *v == 1.0));
+    is(&mut s, "CURS:MAN:TYPE X", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_TYPE, Some(v))) if *v == 0.0));
+    is(&mut s, "CURS:MAN:TYPE y", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_TYPE, Some(v))) if *v == 1.0));
+    is(&mut s, "CURS:MAN:TYPE?", &|o| matches!(o, Out::Instr(Cmd::Curs(scpi::CURS_TYPE, None))));
+    is(&mut s, "CURS:MAN:CAX 1MS", &|o| matches!(o, Out::Instr(Cmd::Curs(k, Some(v))) if *k == leaf("CAX") && (v - 1e-3).abs() < 1e-9));
+    is(&mut s, "CURS:MAN:CBX -200US", &|o| matches!(o, Out::Instr(Cmd::Curs(k, Some(v))) if *k == leaf("CBX") && (v + 2e-4).abs() < 1e-9));
+    is(&mut s, "CURS:MAN:CAY 500MV", &|o| matches!(o, Out::Instr(Cmd::Curs(k, Some(v))) if *k == leaf("CAY") && (v - 0.5).abs() < 1e-6));
+    is(&mut s, "CURS:MAN:CBY -1.5", &|o| matches!(o, Out::Instr(Cmd::Curs(k, Some(v))) if *k == leaf("CBY") && *v == -1.5));
+    is(&mut s, "CURS:MAN:CAX?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("CAX")));
+    is(&mut s, "CURS:MAN:CBY?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("CBY")));
+    is(&mut s, "CURS:MAN:XDEL?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("XDELta")));
+    is(&mut s, "CURSor:MANual:IXDELta?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("IXDELta")));
+    is(&mut s, "CURS:MAN:YDEL?", &|o| matches!(o, Out::Instr(Cmd::Curs(k, None)) if *k == leaf("YDELta")));
+    is(&mut s, "CURS:MAN:SOUR CHAN1", &|o| matches!(o, Out::None));
+    check(reply(&mut s, "CURS:MAN:SOUR?") == "CHAN1", "CURS:MAN:SOUR?: CHAN1");
     check(err(&mut s) == "0,\"No error\"", "no error after the good forms");
     let bad: &[(&str, &str)] = &[
         ("TIM:OFFS x", "-224"),
@@ -626,6 +648,17 @@ fn scope_host_cmds() {
         ("TIM:OFFS 1V", "-224"),
         ("TIM:SCAL:OFFS 1", "-113"),
         ("TIM:OFFS:MAIN 1", "-113"),
+        ("CURS:MODE TRACK", "-224"),
+        ("CURS:MODE", "-109"),
+        ("CURS:MAN:TYPE Z", "-224"),
+        ("CURS:MAN:SOUR CHAN2", "-224"),
+        ("CURS:MAN:CAX x", "-224"),
+        ("CURS:MAN:CAX", "-109"),
+        ("CURS:MAN:CAY 1S", "-224"),
+        ("CURS:MAN:XDEL 1", "-113"),
+        ("CURS:MAN:FOO?", "-113"),
+        ("CURS:CAX 1", "-113"),
+        ("CURS:MAN 1", "-113"),
     ];
     for &(m, code) in bad {
         let o = s.handle(m.as_bytes(), 1);

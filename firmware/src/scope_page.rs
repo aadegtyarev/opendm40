@@ -2064,6 +2064,20 @@ impl App {
     /// cursor measurements (X2-1 + Xf, Y2-1) in the measurement row; the
     /// selection from before the first tap comes back with "off".
     fn sp_cur_cycle(&mut self) {
+        let to = match self.sp_cur_state() {
+            su::CUR_OFF => su::CUR_X,
+            su::CUR_X => su::CUR_Y,
+            _ => su::CUR_OFF,
+        };
+        self.sp_cur_set(to);
+        self.sp_cells();
+    }
+
+    /// The cursor tab in state `to` (CUR_OFF / CUR_X / CUR_Y; the tap's
+    /// cycle, CURSor:MODE / TYPE): the measurement selection with the X or
+    /// the Y cursor items first, or the one from before. The cells: the
+    /// caller.
+    fn sp_cur_set(&mut self, to: u8) {
         const XS: [u8; 2] = [7, 8];
         const YS: [u8; 1] = [17];
         let cur = |id: &u8| XS.contains(id) || YS.contains(id);
@@ -2086,9 +2100,9 @@ impl App {
         let rest = base.0[..base.1].iter().copied().filter(|id| !cur(id));
         let mut sel = [0u8; crate::scope_meas::MAX_SEL];
         let mut n = 0;
-        let lead: &[u8] = match state {
-            su::CUR_OFF => &XS,
-            su::CUR_X => &YS,
+        let lead: &[u8] = match to {
+            su::CUR_X => &XS,
+            su::CUR_Y => &YS,
             _ => &[],
         };
         if lead.is_empty() {
@@ -2108,7 +2122,6 @@ impl App {
         self.meas_n = n;
         self.cursors_from_selection();
         self.cursor_values();
-        self.sp_cells();
     }
 
     /// Cursor tab state from the measurement selection.
@@ -2123,6 +2136,74 @@ impl App {
             // Both (chosen in the Measure tab): the next tap turns them off.
             _ => su::CUR_Y,
         }
+    }
+
+    /// SCPI CURSor:* (scpi.rs `curs_cmd`, Cmd::Curs: the items of
+    /// `CURS_LEAF`, `CURS_MODE`, `CURS_TYPE`); None: not one of them. The
+    /// cursors are the page's own (the tab's state, the positions the drags
+    /// move): X in graph columns 1..NCOL, read on the screen's time axis
+    /// (`cur_time`, as the measurement row's X2-1; a division is DIV_W
+    /// graph columns), Y in the 280-row model, read as CH1's level markers.
+    /// A position set puts the tab on its kind (the screen shows it); one
+    /// off the graph is "Data out of range". The cells repaint on the
+    /// page's next pass (`cells_due`), not here: the page may not be shown.
+    #[inline(never)] // region B: SCPI, also while CH2 streams (no .cold)
+    pub(super) fn scpi_curs(&mut self, cmd: crate::scpi::Cmd, out: &mut crate::scpi::Scpi) -> Option<bool> {
+        use crate::scpi::{Cmd as C, CURS_MODE};
+        let (k, v) = match cmd {
+            C::Curs(k, v) => (k, v),
+            _ => return None,
+        };
+        let i = k as usize;
+        let state = self.sp_cur_state();
+        let (t0, x_px) = self.cur_time();
+        let Some(v) = v else {
+            let (x, y) = (self.cur.x, self.cur.y);
+            let dx = (x[1] as f32 - x[0] as f32) * x_px;
+            match k {
+                // CAX? / CBX?, CAY? / CBY?
+                0 | 1 => out.put_f32(t0 + x[i] as f32 * x_px),
+                2 | 3 => out.put_f32(self.scope.row_volts(y[i - 2])),
+                // XDELta?, IXDELta?, YDELta?
+                4 => out.put_f32(dx),
+                5 => out.put_f32(if dx != 0.0 { 1.0 / dx.abs() } else { f32::NAN }),
+                6 => out.put_f32(self.scope.row_volts(y[1]) - self.scope.row_volts(y[0])),
+                CURS_MODE => out.put_bytes(if state == su::CUR_OFF { b"OFF" } else { b"MAN" }),
+                // TYPE? (CURS_TYPE)
+                _ => out.put_bytes(if state == su::CUR_Y { b"AMPL" } else { b"TIME" }),
+            }
+            return Some(true);
+        };
+        // The tab's state to show (None: as it is).
+        let to = match k {
+            0..=3 => {
+                // The nearest column / row; off the graph: nothing changes.
+                let (r, hi) = if i < 2 { ((v - t0) / x_px, su::NCOL as i32) } else { (self.scope.row_of_volts(v), 279) };
+                let r = if r.is_finite() { crate::inrush::round_i(r) } else { 0 };
+                if !(1..=hi).contains(&r) {
+                    out.set_err("Data out of range");
+                    return Some(false);
+                }
+                if i < 2 {
+                    self.cur.x[i] = r as u16;
+                    (!self.cur.x_on).then_some(su::CUR_X)
+                } else {
+                    self.cur.y[i - 2] = r;
+                    (!self.cur.y_on).then_some(su::CUR_Y)
+                }
+            }
+            // MODE: OFF, or MANual from off (the tab's first state).
+            CURS_MODE if v == 0.0 => Some(su::CUR_OFF),
+            CURS_MODE => (state == su::CUR_OFF).then_some(su::CUR_X),
+            // TYPE (CURS_TYPE): that kind alone.
+            _ => Some(if v == 0.0 { su::CUR_X } else { su::CUR_Y }),
+        };
+        match to {
+            Some(to) if state != to || (self.cur.x_on && self.cur.y_on) => self.sp_cur_set(to),
+            _ => self.cursor_values(),
+        }
+        self.sp.cells_due = true;
+        Some(false)
     }
 
     fn sp_recentre(&mut self, now: u64) {

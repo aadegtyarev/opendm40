@@ -5501,6 +5501,10 @@ impl App {
             self.host_scope = true;
             self.update_rails(clk);
         }
+        // The cursors: no acquisition setting of their own (scope_page.rs).
+        if let Some(r) = self.scpi_curs(cmd, out) {
+            return r;
+        }
         let sc0 = sc;
         let reply = match cmd {
             C::GenFunc(Some(w)) => {
