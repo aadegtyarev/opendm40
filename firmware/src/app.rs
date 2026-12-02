@@ -2173,10 +2173,17 @@ impl App {
         self.update_rails(clk);
     }
 
+    /// The cursors' time axis: seconds at graph column 0 and per graph
+    /// column, from the screen's (Scope::screen_time: stopped, the window
+    /// of the stored record shown).
+    fn cur_time(&self) -> (f32, f32) {
+        let (t0, xinc) = self.scope.screen_time();
+        (t0, xinc * scope::COLS as f32 / crate::scope_ui::GW as f32)
+    }
+
     /// X2-1 (s), Xf (Hz), Y2-1 (V) from the cursor positions (stock formulas).
     fn cursor_values(&mut self) {
-        let sc = &self.scope.s;
-        let t_px = scope::SDIV[sc.tb] / crate::scope_ui::DIV_W as f32;
+        let t_px = self.cur_time().1;
         let dx = (self.cur.x[1] as f32 - self.cur.x[0] as f32) * t_px;
         self.meas_res.v[7] = if self.cur.x_on { dx.abs() } else { f32::NAN };
         self.meas_res.v[8] = if self.cur.x_on && dx.abs() > 0.0 { 1.0 / dx.abs() } else { f32::NAN };
@@ -5564,6 +5571,22 @@ impl App {
             }
             C::TimScale(None) => {
                 out.put_f32(scope::SDIV[sc.tb]);
+                Some(())
+            }
+            C::TimOffs(Some(t)) => match self.scope.host_offset(&mut sc, t) {
+                Err(()) => {
+                    out.set_err("Settings conflict");
+                    return false;
+                }
+                // Stopped: the stored record panned, as a touch pan (no
+                // acquisition change).
+                Ok(true) => return false,
+                // The trigger position.
+                Ok(false) => None,
+            },
+            C::TimOffs(None) => {
+                let (t0, xinc) = self.scope.screen_time();
+                out.put_f32(t0 + (scope::COLS / 2) as f32 * xinc);
                 Some(())
             }
             C::ChScale(Some(v)) => {

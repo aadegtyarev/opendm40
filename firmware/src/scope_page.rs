@@ -1071,7 +1071,7 @@ impl App {
         });
         h.s(if trig { crate::cold_str!(", triggered\r\n") } else { crate::cold_str!(", untriggered\r\n") });
         // The shared start once (each long text is a copy in region C).
-        h.s(crate::cold_str!("# time_s = seconds from the trigger point (untriggered: from the screen centre); "));
+        h.s(crate::cold_str!("# time_s = seconds from the trigger point (untriggered: from the T marker at the stop); "));
         if wave {
             h.s(crate::cold_str!("the value column is ")).s(if amps { crate::cold_str!("amperes through the DMM A jack") } else { crate::cold_str!("volts at the DMM jacks") });
             h.s(crate::cold_str!(" (DMM calibration applied)\r\n"));

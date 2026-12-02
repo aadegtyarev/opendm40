@@ -14,7 +14,7 @@
 //!   # Alientek DM40A, opendm40 0.1, scope record (no real-time clock)
 //!   # timebase 200us/div, 1V/div, probe x1, coupling DC, sample rate 12.5MS/s, samples 26624
 //!   # trigger Edge rising 993mV, mode Auto, triggered
-//!   # time_s = seconds from the trigger point (untriggered: from the screen centre); volts at the probe tip
+//!   # time_s = seconds from the trigger point (untriggered: from the T marker at the stop); volts at the probe tip
 //!   time_s,volts            (a current record of the Wave view: time_s,amperes)
 //!   -1.06496e-03,+1.2345e+00
 //! (fixed-width 26-byte rows, dlog::scope_row). The file length is known

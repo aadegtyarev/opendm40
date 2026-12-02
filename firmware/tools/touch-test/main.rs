@@ -587,6 +587,36 @@ fn zoom_floor_tests(ck: &mut Ck) {
     ck.t("zoom floor: a 1 s/div record stops at 1 ms/div", scope::zoom_floor(scope::TB_MIN, sc.sample_rate()) == 15);
 }
 
+/// TIMebase:OFFSet while running (`Scope::host_offset`): the trigger
+/// position on the nearest engine column (25 us at 1 ms/div), clamped to
+/// the screen (+-5 div), and the screen's time axis after it
+/// (`screen_time`: the centre at the offset); roll: refused, nothing
+/// changed. No record: the stopped branch needs one (emu/scopehosttest.py).
+fn offset_tests(ck: &mut Ck) {
+    let mut sc = scope::Scope::new();
+    let mut s = scope::Settings::DEFAULT;
+    s.tb = 15; // 1 ms/div
+    sc.apply(s, 0);
+    let mut res = vec![];
+    for t in [1.25e-3f32, 1.26e-3, 1.265e-3, -1.25e-3, 1.0, -1.0, 0.0] {
+        let mut s = sc.s;
+        let r = sc.host_offset(&mut s, t);
+        sc.apply(s, 0);
+        let (t0, xinc) = sc.screen_time();
+        res.push((r, sc.s.hpos, ((t0 + 200.0 * xinc) * 1e6).round() as i32, (xinc * 1e9).round() as i32));
+    }
+    let hp: Vec<i32> = res.iter().map(|r| r.1).collect();
+    let us: Vec<i32> = res.iter().map(|r| r.2).collect();
+    ck.t(&format!("TIM:OFFS running: snapped to columns, clamped to the screen (hpos {hp:?})"), hp == [150, 150, 149, 250, 0, 400, 200]);
+    ck.t(&format!("TIM:OFFS running: the screen centre at the offset ({us:?} us), 25 us a column"), us == [1250, 1250, 1275, -1250, 5000, -5000, 0] && res.iter().all(|r| r.0 == Ok(false) && r.3 == 25_000));
+    let mut s = sc.s;
+    s.tb = scope::TB_ROLL;
+    sc.apply(s, 0);
+    let mut s = sc.s;
+    let r = sc.host_offset(&mut s, 1e-3);
+    ck.t("TIM:OFFS in roll: refused, the trigger position kept", sc.rolling() && r == Err(()) && s.hpos == 200);
+}
+
 fn pinch_state_tests(ck: &mut Ck) {
     use scope_ui::{pinch_step, PinchState};
     let (tb, range, tb_min, tb_max) = (13usize, 9usize, 3usize, 24usize);
@@ -1759,6 +1789,7 @@ fn main() {
     trig_volts_tests(&mut ck); // after hit_tests: flash mapped (calibration reads)
     vzoom_tests(&mut ck);
     zoom_floor_tests(&mut ck); // after hit_tests too (Scope::new)
+    offset_tests(&mut ck);
     tap_step_tests(&mut ck);
     hwtrig_tests(&mut ck);
     wave_step_tests(&mut ck);

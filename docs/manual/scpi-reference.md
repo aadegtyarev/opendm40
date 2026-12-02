@@ -552,6 +552,7 @@ and `MEASure:POWer?` then give the real power P in W.
 | `DIGitize` | | One acquisition with the present sweep, then STOP. | both |
 | `TRIGger:STATus?` | | `STOP`, `WAIT`, `AUTO` (untriggered), `TD` (triggered) or `RUN` (roll) | both |
 | `TIMebase[:MAIN]:SCALe[?]` | s/div, 100E-9 .. 50; stopped, no faster than the stored record's zoom limit (16 samples on screen): a faster value is clamped to it (query to read it back) | `+1.000000E-03` | both |
+| `TIMebase[:MAIN]:OFFSet[?]` | s: the time at the screen centre from the trigger point (untriggered: the record's time zero, see the notes; positive moves the trigger point left), to 1/40 div; running, the trigger point stays on the screen (± 5 div, a larger value is clamped); stopped, pans the stored record (clamped to the record); roll: `Settings conflict` | `+0.000000E+00` | both |
 | `CHANnel1:SCALe[?]` | V/div at the probe tip, 0.002 .. 10 (times the probe factor; 0.005 / 0.002 are a digital zoom of 0.01) | `+1.000000E+00` | both |
 | `CHANnel1:COUPling[?]` | `AC` or `DC` | `AC` or `DC` | both |
 | `CHANnel1:OFFSet[?]` | V added to the signal (positive moves the trace up) | `+0.000000E+00` | both |
@@ -591,7 +592,8 @@ and `MEASure:POWer?` then give the real power P in W.
   4), `WORD` the 10-bit code as a little-endian 16-bit word.
 - `WAVeform:PREamble?`: format 0 BYTE / 1 WORD; type 0 screen columns, 2
   record; count 1. Point i is at time `(i - xref) * xinc + xorig` seconds
-  from the trigger point (screen centre when untriggered) and has
+  from the trigger point (untriggered: the record's time zero, see
+  `TIMebase:OFFSet`) and has
   `(data - yref) * yinc + yorig` volts (BYTE: the middle of the four codes
   a byte stands for).
 - `WAVeform:DATA?` for the record (any POINts other than SCReen) needs the
@@ -601,6 +603,14 @@ and `MEASure:POWer?` then give the real power P in W.
   over Bluetooth at most 6 kB.
 - Only the SCReen + BYTE reply may be combined with other queries in one
   message.
+- `TIMebase:OFFSet` is the trigger position the T marker shows (a drag of
+  it does the same); a timebase change keeps the marker's place on the
+  screen, so the offset scales with it. Stopped, the record is panned as by
+  a swipe (the marker stays) to the time from the record's time zero: its
+  trigger point, or, untriggered, the sample under the T marker on the
+  screen it was stopped on (a roll record: its newest screen), so the
+  screen's time axis goes on across the STOP. Pans do not move the time
+  zero (the preamble, Save CSV): the same offset shows the same window.
 
 ## Protocol decoder
 

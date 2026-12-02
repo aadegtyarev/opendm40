@@ -930,7 +930,10 @@ fn nums<const N: usize>(a: &[u8]) -> [u32; N] {
 ///   SOURce:FUNCtion:SQUare:DCYCle <%>   OUTPut ON|OFF
 ///   Queries: FREQ? = the actual (clamped + quantised) frequency, DCYC? the
 ///   effective duty, VOLT? / OFFS? the set values (OFFS? with AUTO: Vpp/2)
-///   TIMebase[:MAIN]:SCALe <s/div>   CHANnel1:SCALe <V/div>   CHANnel1:COUPling AC|DC
+///   TIMebase[:MAIN]:SCALe <s/div>   TIMebase[:MAIN]:OFFSet <s> (the time at the
+///   screen centre from the trigger point: running the trigger position,
+///   stopped a pan of the stored record; whole screen columns, clamped)
+///   CHANnel1:SCALe <V/div>   CHANnel1:COUPling AC|DC
 ///   TRIGger[:EDGE]:LEVel <V>   TRIGger[:EDGE]:SLOPe POS|NEG   TRIGger:SWEep AUTO|NORM|SING
 ///   TRIGger[:EDGE]:SOURce CHANnel1|GENerator|CHANnel2 (GEN: the generator's
 ///   output computed from its timers; CHAN2: the DMM channel's samples, the
@@ -966,6 +969,9 @@ pub enum Cmd {
     GenDuty(Option<f32>),
     GenOut(Option<bool>),
     TimScale(Option<f32>),
+    /// TIMebase[:MAIN]:OFFSet: the time at the screen centre from the
+    /// trigger point, s (App::scpi, Scope::screen_time / host_offset).
+    TimOffs(Option<f32>),
     ChScale(Option<f32>),
     ChCoup(Option<bool>),
     TrigLevel(Option<f32>),
@@ -1674,8 +1680,11 @@ fn gen_scope_cmd(parts: &[&[u8]], arg: &[u8], query: bool) -> Result<Cmd, &'stat
         };
     }
     if kw(p0, "TIMebase") {
-        // TIMebase[:MAIN][:SCALe]
-        return if parts[1..].iter().all(|p| kw(p, "MAIN") || kw(p, "SCALe")) {
+        // TIMebase[:MAIN]:OFFSet, TIMebase[:MAIN][:SCALe]
+        let n = parts.len();
+        return if n >= 2 && kw(parts[n - 1], "OFFSet") && parts[1..n - 1].iter().all(|p| kw(p, "MAIN")) {
+            Ok(Cmd::TimOffs(num(b"S", any)?))
+        } else if parts[1..].iter().all(|p| kw(p, "MAIN") || kw(p, "SCALe")) {
             Ok(Cmd::TimScale(num(b"S", pos)?))
         } else {
             Err("Undefined header")

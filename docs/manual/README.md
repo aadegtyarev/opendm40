@@ -1612,8 +1612,8 @@ While it is on, the edge trigger does not use the trigger hardware.
 
 The CSV starts with comment lines (timebase, V/div, probe, coupling,
 sample rate, trigger), then `time_s,volts`. Time 0 is the trigger point
-(the screen centre if the capture did not trigger); the values are volts at
-the probe tip (with CH1 type **Cur**: `time_s,amperes`). A capture saved in the [Wave view](#wave-view-the-scope-on-the-multimeter-inputs)
+(if the capture did not trigger: where the T marker was on the screen it
+stopped on; a pan does not move it); the values are volts at the probe tip (with CH1 type **Cur**: `time_s,amperes`). A capture saved in the [Wave view](#wave-view-the-scope-on-the-multimeter-inputs)
 on the A function has `time_s,amperes`: the current through the A jack.
 
 ### Protocol decoder

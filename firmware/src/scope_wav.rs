@@ -7,9 +7,10 @@
 //!   WAV:PRE? -> format,type,points,count,xinc,xorig,xref,yinc,yorig,yref
 //!     format 0 BYTE, 1 WORD; type 0 screen columns (NORMal), 2 the record
 //!     (RAW); count 1; point i: t = (i - xref) * xinc + xorig seconds from
-//!     the trigger point (untriggered: the screen centre), volts at the
-//!     probe tip (wave view: SI of the DMM jacks) = (data - yref) * yinc +
-//!     yorig.
+//!     the trigger point (untriggered: the record's time zero,
+//!     Scope::record_info), volts at the probe tip (wave view: SI of the
+//!     DMM jacks) = (data - yref) * yinc + yorig. The screen's x:
+//!     Scope::screen_time (stopped: the window a pan shows).
 //!
 //! The record lives in the scope buffer (scope::BUF, up to scope::CAP
 //! samples = 88 KB as words) and is only consistent while the scope is
@@ -156,9 +157,10 @@ pub fn preamble(app: &App, out: &mut Scpi) {
     let sc = &app.scope;
     let word = app.wav_word;
     let (ty, n, xinc, xorig) = if app.wav_points == 0 {
-        // The screen: 10 divisions, the trigger at column hpos.
-        let xinc = scope::SDIV[sc.s.tb.min(scope::SDIV.len() - 1)] * 10.0 / scope::COLS as f32;
-        (0, scope::COLS, xinc, -(sc.s.hpos as f32) * xinc)
+        // The screen: 10 divisions, the trigger at column hpos (stopped:
+        // the window of the stored record shown).
+        let (t0, xinc) = sc.screen_time();
+        (0, scope::COLS, xinc, t0)
     } else {
         let rec = record(app);
         let (stride, n) = decimate(rec.len(), app.wav_points);

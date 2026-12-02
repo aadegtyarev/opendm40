@@ -606,7 +606,37 @@ fn decode_cmds() {
     }
 }
 
+/// The scope's host commands (TIMebase:OFFSet): the Cmd of each form, the
+/// bad values (no Cmd, the error).
+fn scope_host_cmds() {
+    let mut s = Scpi::new();
+    let is = |s: &mut Scpi, m: &str, f: &dyn Fn(&Out) -> bool| {
+        let o = s.handle(m.as_bytes(), 1);
+        check(f(&o), m);
+    };
+    is(&mut s, "TIM:OFFS 1MS", &|o| matches!(o, Out::Instr(Cmd::TimOffs(Some(v))) if (v - 1e-3).abs() < 1e-9));
+    is(&mut s, "TIMebase:MAIN:OFFSet -2.5E-3", &|o| matches!(o, Out::Instr(Cmd::TimOffs(Some(v))) if (v + 2.5e-3).abs() < 1e-9));
+    is(&mut s, "TIM:OFFS 0", &|o| matches!(o, Out::Instr(Cmd::TimOffs(Some(v))) if *v == 0.0));
+    is(&mut s, "TIM:MAIN:OFFS?", &|o| matches!(o, Out::Instr(Cmd::TimOffs(None))));
+    is(&mut s, "TIM:SCAL?", &|o| matches!(o, Out::Instr(Cmd::TimScale(None))));
+    check(err(&mut s) == "0,\"No error\"", "no error after the good forms");
+    let bad: &[(&str, &str)] = &[
+        ("TIM:OFFS x", "-224"),
+        ("TIM:OFFS", "-109"),
+        ("TIM:OFFS 1V", "-224"),
+        ("TIM:SCAL:OFFS 1", "-113"),
+        ("TIM:OFFS:MAIN 1", "-113"),
+    ];
+    for &(m, code) in bad {
+        let o = s.handle(m.as_bytes(), 1);
+        let none = matches!(o, Out::None) && s.len == 0;
+        let e = err(&mut s);
+        check(none && e.starts_with(&format!("{code},\"")), &format!("{m:?}: no reply / Cmd ({none}), SYST:ERR? {e:?} (want {code})"));
+    }
+}
+
 fn main() {
+    scope_host_cmds();
     decode_cmds();
     suffixes();
     set_commands();

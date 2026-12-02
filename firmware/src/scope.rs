@@ -617,6 +617,14 @@ pub struct Scope {
     t_s0: Option<u32>,
     t_step: f32,
     stored_t0: Option<u32>,
+    /// The frame of the stored record on screen: its first sample (a
+    /// zoomed-out frame: before 0) and samples per screen (`frame`,
+    /// `zoom_frame`); 0 samples from a new record until its first frame.
+    /// The screen's time axis while stopped (`screen_time`).
+    shown: (f32, f32),
+    /// The stored record's time zero once a pan moved its window (sample
+    /// index, `record_info`); None from a new record until then.
+    stored_zero: Option<usize>,
 }
 
 /// The DMM-input source of the scope page (docs/dmm-input-scope-
@@ -981,6 +989,8 @@ impl Scope {
             t_s0: None,
             t_step: 1.0,
             stored_t0: None,
+            shown: (0.0, 0.0),
+            stored_zero: None,
         };
         // WAVE is not loaded on the device (.dmabuf): set up in place.
         unsafe { core::ptr::addr_of_mut!(WAVE).write(Wave::NEW) };
@@ -1523,6 +1533,8 @@ impl Scope {
     /// linear record dropped its stale samples in DMA.pre; stream, roll,
     /// the coded ring at <= PK_FS, wave view).
     fn snapshot_mark(&mut self, off: usize, len: usize, anchor: usize, trig: Option<usize>, roll: bool, head: usize) {
+        self.shown.1 = 0.0;
+        self.stored_zero = None;
         let r = rg();
         if r.raw {
             r.raw = false;
@@ -1672,6 +1684,7 @@ impl Scope {
     /// A frame of the stored record: the screen from `start`.
     fn frame(&mut self, start: usize, trig: Option<usize>) -> Option<Frame<'static>> {
         self.seq = self.seq.wrapping_add(1);
+        self.shown = (start as f32, self.screen as f32);
         Some(Frame { data: self.rec_view().sub(start, start + self.screen), cols: None, trig, fs: self.sample_rate(), seq: self.seq })
     }
 
@@ -2250,10 +2263,42 @@ impl Scope {
             return;
         }
         let per = self.zoom_screen(self.s.tb) as i64;
+        self.set_anchor(a0 as i64 - cols as i64 * per / COLS as i64);
+    }
+
+    /// TIMebase:OFFSet <t> (App::scpi; `s` its copy of the settings).
+    /// Stopped with a stored record: its window centred `t` seconds after
+    /// its time zero (`record_info`), snapped to whole screen columns from
+    /// there and stopped where a pan stops, re-rendered on the next poll
+    /// (Ok(true): nothing to apply). Else the trigger position, the engine
+    /// column of the trigger point, where a drag of the T marker stops: 0 ..
+    /// COLS (Ok(false): the caller applies `s`). Roll: Err (no trigger
+    /// position; the page does not drag it). SCPI only: region C.
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", link_section = ".cold")]
+    pub fn host_offset(&mut self, s: &mut Settings, t: f32) -> Result<bool, ()> {
+        if self.rolling() {
+            return Err(());
+        }
+        if !s.run && self.anchor().is_some() {
+            let col = self.zoom_screen(self.s.tb) as f32 / COLS as f32;
+            let k = crate::inrush::round_i(t * self.stored_fs as f32 / col);
+            self.set_anchor(crate::inrush::round_i(self.record_info().1 as f32 + k as f32 * col) as i64);
+            return Ok(true);
+        }
+        let xinc = SDIV[s.tb] * 10.0 / COLS as f32;
+        s.hpos = crate::inrush::round_i((COLS / 2) as f32 - t / xinc).clamp(0, COLS as i32);
+        Ok(false)
+    }
+
+    /// The stored record's screen centre at sample `a`, clamped where the
+    /// window stops (zoom_frame: start = anchor - per / 2, at most len -
+    /// per), so a pan back from an end moves at once. Its time zero stays
+    /// where the window before put it (`record_info`).
+    fn set_anchor(&mut self, a: i64) {
+        self.stored_zero = Some(self.record_info().1);
+        let per = self.zoom_screen(self.s.tb) as i64;
         let len = self.stored_len as i64;
-        let a = a0 as i64 - cols as i64 * per / COLS as i64;
-        // Clamped where the window stops (zoom_frame: start = anchor -
-        // per / 2, at most len - per), so a pan back from an end moves at once.
         let (lo, hi) = if per <= len { (per / 2, len - per + per / 2) } else { (0, len - 1) };
         self.stored_anchor = a.clamp(lo, hi) as usize;
         self.stored_roll = false;
@@ -2283,11 +2328,43 @@ impl Scope {
         }
     }
 
-    /// The stored record's sample rate, time-zero index (the trigger point,
-    /// else the sample at the screen centre) and whether it triggered.
+    /// The stored record's sample rate, time-zero index and whether it
+    /// triggered. Time zero: the trigger point; untriggered, the sample
+    /// under the T marker (column hpos) of the window it was stopped on (a
+    /// roll record: its newest screen), so the screen's time axis goes on
+    /// across the STOP (within the record: a roll record shorter than the
+    /// screen from its first sample). A pan or TIMebase:OFFSet moves the
+    /// window, not the time zero (`set_anchor`).
     pub fn record_info(&self) -> (u32, usize, bool) {
-        let t0 = self.stored_trig.unwrap_or(if self.stored_roll { self.stored_len.saturating_sub(1) } else { self.stored_anchor });
+        let t0 = self.stored_trig.or(self.stored_zero).unwrap_or_else(|| {
+            let (w0, want) = self.zoom_window(self.stored_tb as usize);
+            let t = crate::inrush::round_i(w0 + want as f32 * self.stored_s.hpos as f32 / COLS as f32);
+            t.clamp(0, self.stored_len.max(1) as i32 - 1) as usize
+        });
         (self.stored_fs, t0, self.stored_trig.is_some())
+    }
+
+    /// The screen's time axis: seconds from the time zero at the start of
+    /// engine column 0, and seconds per column. Running (also a STOP's
+    /// frozen frame): the trigger point on column hpos, as acquired.
+    /// Stopped: the window of the stored record on screen, wherever a zoom,
+    /// a pan or TIMebase:OFFSet put it (the T marker stays on column hpos),
+    /// from the record's time zero (`record_info`, fixed). WAV:PRE?
+    /// (SCReen), TIMebase:OFFSet and the cursors read it.
+    pub fn screen_time(&self) -> (f32, f32) {
+        let xinc = SDIV[self.s.tb.min(SDIV.len() - 1)] * 10.0 / COLS as f32;
+        if self.s.run || !self.stored_valid || self.stored_len < 2 || self.stored_fs == 0 || self.off_record {
+            return (-(self.s.hpos as f32) * xinc, xinc);
+        }
+        let (w0, n) = if self.zoom_pending || self.shown.1 == 0.0 {
+            // The window the next re-render shows.
+            let (w0, want) = self.zoom_window(self.s.tb);
+            (w0, want as f32)
+        } else {
+            self.shown
+        };
+        let fs = self.stored_fs as f32;
+        ((w0 - self.record_info().1 as f32) / fs, n / COLS as f32 / fs)
     }
 
     /// The timebase (TB index) the stored record was captured at.
@@ -2337,16 +2414,9 @@ impl Scope {
         if self.s.run || !self.stored_valid || self.stored_len < 2 {
             return (0.0, 1.0);
         }
-        let len = self.stored_len as f32;
-        let want = self.zoom_screen(self.s.tb) as f32;
-        let w0 = if self.stored_roll {
-            len - want
-        } else if want <= len {
-            (self.stored_anchor as f32 - (want / 2.0) as u32 as f32).clamp(0.0, len - want)
-        } else {
-            self.stored_anchor as f32 - (want / 2.0) as u32 as f32
-        };
-        (-w0 / want, (len - w0) / want)
+        let (w0, want) = self.zoom_window(self.s.tb);
+        let want = want as f32;
+        (-w0 / want, (self.stored_len as f32 - w0) / want)
     }
 
     /// Ask for one re-render of the stored record while stopped (a scope view
@@ -2712,6 +2782,25 @@ impl Scope {
         (screen * self.stored_fs as u64 / fs_tb.max(1) as u64).clamp(2, u32::MAX as u64)
     }
 
+    /// The window of the stored record a screen at timebase `tb` shows: its
+    /// first sample (before 0 when the screen spans more than the record)
+    /// and samples per screen. A roll record: its newest samples at the
+    /// right edge; else centred on the anchor, inside the record when it
+    /// fits. The re-render's (`zoom_frame`), the record bar's and the
+    /// screen's time axis's (`screen_time`, `record_info`).
+    fn zoom_window(&self, tb: usize) -> (f32, u64) {
+        let len = self.stored_len as u64;
+        let want = self.zoom_screen(tb);
+        let w0 = if self.stored_roll {
+            len as f32 - want as f32
+        } else if want <= len {
+            (self.stored_anchor as u64).saturating_sub(want / 2).min(len - want) as f32
+        } else {
+            self.stored_anchor as f32 - (want / 2) as f32
+        };
+        (w0, want)
+    }
+
     /// Re-render a window of the stored record at the current timebase, anchored
     /// on the feature that was on screen when acquisition stopped (a roll record
     /// on its newest sample at the right edge, as it was displayed).
@@ -2721,14 +2810,10 @@ impl Scope {
         }
         self.off_record = false;
         let len = self.stored_len;
-        let want = self.zoom_screen(self.s.tb);
+        let (w0, want) = self.zoom_window(self.s.tb);
+        self.shown = (w0, want as f32);
         if want <= len as u64 {
-            let want = want as usize;
-            let start = if self.stored_roll {
-                len - want
-            } else {
-                self.stored_anchor.saturating_sub(want / 2).min(len - want)
-            };
+            let (start, want) = (w0 as usize, want as usize);
             let trig = self.stored_trig.and_then(|t| t.checked_sub(start).filter(|_| t < start + want));
             self.seq = self.seq.wrapping_add(1);
             return Some(Frame { data: self.rec_view().sub(start, start + want), cols: None, trig, fs: self.stored_fs, seq: self.seq });
@@ -2739,7 +2824,6 @@ impl Scope {
         // f32 column edges: exact up to 2^24 samples, and beyond that a column
         // spans >= 40 K samples (> the whole record), so rounding is invisible.
         let step = want as f32 / COLS as f32;
-        let w0 = if self.stored_roll { len as f32 - want as f32 } else { self.stored_anchor as f32 - (want / 2) as f32 };
         let rec = self.rec_view();
         let cols = unsafe { &mut *core::ptr::addr_of_mut!(ROLL_COLS) };
         for (i, c) in cols.iter_mut().enumerate() {
